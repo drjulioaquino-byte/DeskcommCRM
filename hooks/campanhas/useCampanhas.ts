@@ -11,13 +11,15 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { showApiError } from "@/components/feedback/ApiErrorToast";
 import { apiClient } from "@/lib/api/client";
 import type { ContagemDaCampanha, TaxasDaCampanha } from "@/lib/campanhas/metricas";
+import type { FonteDaCampanha } from "@/lib/campanhas/modelo";
 import type { StatusDaCampanha } from "@/lib/campanhas/tipos";
 
 export interface CampanhaDaLista {
   id: string;
   name: string;
   status: StatusDaCampanha;
-  channel_session_id: string;
+  /** Nulo em campanha de e-mail (baseline: `campaigns_numero_ou_email_check`). */
+  channel_session_id: string | null;
   snapshot_total: number;
   snapshot_eligible: number;
   snapshot_excluded: number;
@@ -27,6 +29,9 @@ export interface CampanhaDaLista {
   cancelled_at: string | null;
   created_at: string;
   created_by: string | null;
+  /** Migration 0710: `template` = modelo aprovado pelo número oficial; 9334: `email`. */
+  message_mode?: "text" | "template" | "email";
+  provider_template_name?: string | null;
 }
 
 export interface CampanhaDetalhada extends CampanhaDaLista {
@@ -38,6 +43,8 @@ export interface CampanhaDetalhada extends CampanhaDaLista {
   agent_id?: string | null;
   description: string | null;
   message_body: string | null;
+  /** Migration 9334 (#3441): assunto do e-mail; `null` nas campanhas de WhatsApp. */
+  email_subject?: string | null;
   base_legal: string;
   lia_ref: string | null;
   audience_filter: Record<string, unknown>;
@@ -45,11 +52,28 @@ export interface CampanhaDetalhada extends CampanhaDaLista {
   prepared_at: string | null;
   paused_at: string | null;
   failure_code: string | null;
+  /** A frase do motivo, quando a campanha parou sozinha por uma falha do envio inteiro. */
+  failure_detail?: string | null;
+  provider_template_language?: string | null;
+  provider_template_variables?: Record<string, FonteDaCampanha>;
   intervalo_segundos: number | null;
   janela_inicio_hora: number | null;
   janela_fim_hora: number | null;
   teto_diario: number | null;
   teto_horario: number | null;
+  /** Migration 0711: `rapida` = tudo de uma vez pelo número oficial; `gradual` = uma por minuto. */
+  velocidade?: "gradual" | "rapida" | "transmissao";
+  /** Migration 0712: o id do broadcast no provedor, depois que a lista foi entregue. */
+  provider_broadcast_id?: string | null;
+  /** Migration 0765: texto sai em balões, um por parágrafo. */
+  split_messages?: boolean;
+  /**
+   * O modo de teste do número, ANTES de iniciar (#5386, saída 2): quantos
+   * destinatários ainda na fila a trava vai recusar. `null` = nada a avisar
+   * (número fora do modo de teste, ou fila toda dentro dele). Vem só quando a
+   * campanha está `ready`, que é onde "Iniciar envio" e "Enviar teste" existem.
+   */
+  modo_de_teste?: { vao_falhar: number } | null;
 }
 
 export interface Destinatario {
@@ -61,6 +85,14 @@ export interface Destinatario {
   eligibility_status: string;
   exclusion_reason: string | null;
   legenda_da_exclusao: string | null;
+  /** A frase da falha (em português; a tela traduz), quando a plataforma disse por quê. */
+  motivo_da_falha?: string | null;
+  /**
+   * O código da falha ao lado da frase (#5386): a tela decide o que oferecer
+   * sem reinterpretar o texto. `pre_go_live` / `pre_go_live_indisponivel` são o
+   * modo de teste do canal; o resto segue mostrando `motivo_da_falha`.
+   */
+  codigo_da_falha?: string | null;
   sent_at: string | null;
   delivered_at: string | null;
   read_at: string | null;
@@ -168,7 +200,9 @@ export function useAcaoDeCampanha(id: string) {
         `/api/v1/campaigns/${id}/${entrada.acao}`,
         entrada.corpo ?? {},
       ),
-    onSuccess: () => {
+    // Também na falha: uma ação pode gravar parte antes de falhar (o
+    // cancelamento sem a fila fechada), e a tela tem de mostrar o estado real.
+    onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["campanha", id] });
       void qc.invalidateQueries({ queryKey: ["campanha-metricas", id] });
       void qc.invalidateQueries({ queryKey: ["campanha-destinatarios", id] });
@@ -184,6 +218,12 @@ export function usePreviaDaAudiencia() {
       audience_filter: Record<string, unknown>;
       message_body: string;
       campaign_id?: string;
+      modelo?: {
+        channel_session_id: string;
+        name: string;
+        language: string;
+        variables: Record<string, FonteDaCampanha>;
+      };
     }) => (await apiClient.post<{ data: PreviaDaAudiencia }>("/api/v1/campaigns/preview", corpo)).data,
     onError: (err) => showApiError(err),
   });
@@ -209,5 +249,46 @@ export function useEditarCampanha(id: string) {
       void qc.invalidateQueries({ queryKey: ["campanhas"] });
     },
     onError: (err) => showApiError(err),
+  });
+}
+
+/** Uma variável de um modelo, como a campanha a mostra (rota `campaigns/modelos`). */
+export interface VariavelDoModelo {
+  chave: string;
+  rotulo: string;
+  tipo: "texto" | "midia" | "sufixo_de_link" | "cupom" | "nao_suportada";
+  origens: FonteDaCampanha["kind"][];
+  contexto_antes: string;
+  contexto_depois: string;
+}
+
+export interface ModeloParaCampanha {
+  name: string;
+  language: string;
+  status: string;
+  category: string | null;
+  aprovado: boolean;
+  parameter_format: string | null;
+  components: unknown;
+  saved_values: Record<string, string>;
+  variaveis: VariavelDoModelo[];
+}
+
+/**
+ * O que uma campanha pode mandar pelo número escolhido: o modo dele e, no
+ * oficial, os modelos espelhados da conexão. `enabled` só com número escolhido.
+ */
+export function useModelosDaCampanha(channelSessionId: string) {
+  return useQuery({
+    queryKey: ["campanhas", "modelos", channelSessionId],
+    enabled: channelSessionId !== "",
+    queryFn: async () =>
+      (
+        await apiClient.get<{
+          data: { modo: "text" | "template" | null; transmissao: boolean; modelos: ModeloParaCampanha[] };
+        }>(
+          `/api/v1/campaigns/modelos?channel_session_id=${encodeURIComponent(channelSessionId)}`,
+        )
+      ).data,
   });
 }

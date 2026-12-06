@@ -31,7 +31,20 @@ export type Actor =
    * porque nem todo caminho conhece o agente (token externo, por exemplo) — e
    * "não sei qual agente" tem de virar atividade de sistema, nunca linha perdida.
    */
-  | { type: "ai_agent"; id: string; role: string; api_token_id?: string; agent_id?: string }
+  | {
+      type: "ai_agent";
+      id: string;
+      role: string;
+      api_token_id?: string;
+      agent_id?: string;
+      /**
+       * `assisted` quando quem age é um agente em modo ASSISTIDO (doc 301 = B).
+       * Viaja para o `metadata` do evento como `actor_operation_mode`, e é por
+       * ele que o motor de automação segura as ações que falam com o cliente
+       * (`lib/automation/parada-no-assistido.ts`). Ausente = automático.
+       */
+      operation_mode?: "assisted";
+    }
   /**
    * TOKEN DE SERVIDOR sem escopo de agente — uma integração, não uma pessoa.
    *
@@ -68,10 +81,53 @@ export type Actor =
    *
    * Sem este campo, o carimbo se decide só pelo tipo do ator, e a mensagem que a
    * IA escreveu aparece no balão como "Automação" e some de `envios_por_ia`.
+   *
+   * `agent_id` (#3373) é a linha em `ai_agents` do agente que ESCREVEU o texto
+   * — o mesmo campo do ator `ai_agent` e pela mesma razão: o `id` deste ator é
+   * a REGRA que disparou, e a assinatura `por_agente` (#3310) precisa do nome
+   * de quem escreveu, não do nome de quem mandou disparar.
+   *
+   * `operation_mode` (doc 301 = B) é a marca HERDADA: a regra rodou por causa de
+   * algo que a IA fez no modo assistido, e o que ela escreve leva a mesma marca
+   * (`marcaHerdadaDoEvento` em `lib/automation/parada-no-assistido.ts`).
    */
-  | { type: "webhook_source"; id: string; textoEscritoPelaIA?: true };
+  | { type: "webhook_source"; id: string; textoEscritoPelaIA?: true; agent_id?: string; operation_mode?: "assisted" }
+  /**
+   * MÓDULO CONECTADO (spec 33, F2) — o token curto que um módulo `connected` busca com o segredo da
+   * instalação. Não é pessoa, nem agente, nem integração do cliente: é o módulo.
+   *
+   * `id` é o id do TOKEN (`api_tokens.id`) e `slug` é `<publisher>/<name>` da instalação. O `id` NUNCA
+   * pode ir para coluna de pessoa (`…_by_user_id`, `owner_user_id`): o audit grava o token em
+   * `actor_api_token_id` e o módulo em `metadata.module`. Quem decide pessoa compara com `"user"`.
+   */
+  | {
+      type: "module";
+      id: string;
+      slug: string;
+      /**
+       * A pessoa (`auth.users.id`) de quem a tela do módulo agiu, vinda do JWT de contexto (F3). Só
+       * vai para `metadata.person_id` do audit; NUNCA para coluna de pessoa com FK nem para decidir dono.
+       */
+      pessoaId?: string;
+    };
 
 export interface HandlerCtx {
+  /**
+   * POR ONDE a identidade entrou (`resolveAuthDual`): sessão de navegador ou
+   * Bearer. Opcional porque o MCP e os chamadores internos não têm `resolveAuthDual`.
+   *
+   * Existe porque `actor.type` NÃO responde isso sozinho: quando a integração
+   * chama com um ator que o runtime resolve como pessoa, a única diferença que
+   * resta é a PORTA — e é dela que dependem as escolhas de segurança do handler
+   * (o embed de `crm_leads` que a service role transforma em vazamento, por
+   * exemplo). Sem o campo, o handler cai na heurística de sempre.
+   */
+  via?: "session" | "token";
+  /** Módulo `amigo`: a escrita vem do turno do agente (contexto do servidor, nunca do corpo). */
+  amigoAgentExecution?: boolean;
+  amigoAgentToolIds?: readonly string[];
+  /** O papel autenticado do MCP, para o domínio do Amigo quando o ator não traz papel. */
+  amigoRole?: string;
   prospectingDelivery?: ProspectingDelivery;
   agentOperation?: AgentOperationContext;
   meetingDelivery?: MeetingDeliveryContext;
@@ -83,12 +139,38 @@ export interface HandlerCtx {
   serviceBoundary?: ServiceBoundary | null;
   /** Origem de evento derivado; não é campo de input público. */
   serviceOrigin?: ServiceOrigin;
+  /**
+   * Texto ORIGINAL de uma mensagem que saiu como nota de voz (Fase 6a do
+   * plano de voz) — vira `messages.media_derived_text`, para a thread não
+   * ficar cega depois que o `body` virou áudio (busca, LGPD, classificador de
+   * follow-up leem esta coluna, não `body`, para mídia).
+   *
+   * Nunca vem do corpo de uma requisição pública, de propósito: um campo
+   * assim aberto deixaria qualquer chamador da API gravar texto que não bate
+   * com o áudio de verdade. Só `sendTurnMessage` o preenche.
+   */
+  aiVoiceDerivedText?: string | null;
   /** Chave HTTP validada na borda para replay de uma criação. */
   idempotencyKey?: string;
+  /**
+   * Escopos do TOKEN que chamou, quando a identidade entrou por Bearer (#4515).
+   *
+   * Mora no CTX pelo mesmo motivo de `onBehalfOf`: o mesmo input atravessa a
+   * rota e a ferramenta MCP, e um campo de escopo no input público seria um
+   * pedido de permissão escrito por quem pede. Sessão de navegador não tem
+   * escopo nenhum — o campo fica ausente, e é isso que mantém o caminho da tela
+   * funcionando exatamente como antes.
+   */
+  escoposDoToken?: readonly string[];
   /** Identidade estável do job interno; não usar claim, que muda em cada reclaim. */
   sourceJobId?: string;
   organization_id: string;
   actor: Actor;
+  /**
+   * Id da linha do token (`api_tokens.id`) quando a chamada veio por Bearer, nas
+   * rotas REST de integração. Vira `actorApiTokenId` do audit. Sessão não tem.
+   */
+  apiTokenId?: string;
   /**
    * Autoria "em nome de" (#1613): a PESSOA por cuja decisão o token envia.
    *
@@ -100,6 +182,11 @@ export interface HandlerCtx {
    * o ctx não — falha fechada, nunca grava por omissão.
    */
   onBehalfOf?: { userId: string; userName?: string | null; tokenName?: string | null };
+  /**
+   * Presente SOMENTE quando o ingresso (REST ou MCP) validou o escopo
+   * `messages:institutional` para envio sem efeitos colaterais no atendimento.
+   */
+  dispatchMode?: "institutional";
   requestId: string;
   /**
    * Idioma de quem chamou, só quando é um usuário humano de verdade — as

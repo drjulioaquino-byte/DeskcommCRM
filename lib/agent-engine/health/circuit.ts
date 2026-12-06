@@ -13,9 +13,11 @@
  * Fontes HONESTAS (só o que já é drenado/medido — nada inventado):
  *   - block rate = send_ledger.status='vetoed' (is_blocked, F2-06) / total de
  *     tentativas de outbound do número na janela. Atribuição ao número: exists em
- *     conversations (contact_id + channel_session_id, is_group=false) — o vínculo
- *     durável contato↔sessão no CRM. É o sinal por-envio do "outbound que virou
- *     is_blocked"; contacts.is_blocked é o estado por-contato.
+ *     conversations (contact_id + channel_session_id) — o vínculo durável
+ *     contato↔sessão no CRM, incluindo as conversas de GRUPO da mesma sessão
+ *     (#2729: o envio do grupo queima o mesmo número, e o circuito é do número).
+ *     É o sinal por-envio do "outbound que virou is_blocked"; contacts.is_blocked
+ *     é o estado por-contato.
  *   - response rate = contatos (do número) contatados (send_ledger 'accepted') que
  *     responderam (evento ai_agent.dispatch_requested no event_log, F2-05) / contatados.
  *     ponytail: é um PROXY (janela grosseira; conversa iniciada por inbound infla o
@@ -32,6 +34,11 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import type pg from 'pg';
+
+import { traduzir } from '@/lib/i18n/dicionario';
+import { preencher } from '@/lib/i18n/idioma-do-aviso';
+import { normalizarIdioma, type Idioma } from '@/lib/i18n/idiomas';
+import { redeSocial } from '@/lib/channels/social/catalog';
 
 import type { Logger } from '../obs/logger';
 import { enforceHolds } from '../edge/crm/session-watchdog';
@@ -102,12 +109,19 @@ interface SessionRates {
 /**
  * Computa block/response rate do número na janela — só de fontes já drenadas/medidas.
  * Atribuição send_ledger→número: `exists` em conversations (contact_id +
- * channel_session_id, is_group=false) — send_ledger não guarda a sessão; a
- * conversa 1:1 do contato no número é o vínculo durável. Inbound via evento
+ * channel_session_id) — send_ledger não guarda a sessão; a conversa do contato
+ * naquele número é o vínculo durável. **Inclui as conversas de GRUPO da mesma
+ * sessão (#2729)**: com a chave do grupo ligada a IA envia por ali, e um envio
+ * que o circuito não vê é um bloqueio que ele não pausa antes de acontecer —
+ * a conta passa a ser do NÚMERO, que é quem queima. Inbound via evento
  * ai_agent.dispatch_requested no event_log do CRM (payload.channel_session_id/
- * contact_id — as chaves que lib/waha/ingest.ts emite).
+ * contact_id — as chaves que lib/waha/ingest.ts e o ingest de grupo emitem).
+ *
+ * @internal exportada para o invariante `saude-do-numero-conta-o-grupo`: a régua
+ * é o SQL, então o teste tem de rodá-lo contra um Postgres de verdade — um dublê
+ * de `query` provaria só que a função sabe chamar um dublê.
  */
-async function computeSessionRates(
+export async function computeSessionRates(
   db: pg.Pool,
   tenantId: string,
   channelSessionId: string,
@@ -126,28 +140,28 @@ async function computeSessionRates(
             and exists (
               select 1 from conversations c
               where c.organization_id = $1 and c.contact_id = sl.contact_id
-                and c.channel_session_id = $2::uuid and c.is_group = false))::int as total_sends,
+                and c.channel_session_id = $2::uuid))::int as total_sends,
        (select count(*) from send_ledger sl
           where sl.organization_id = $1 and sl.status = 'vetoed'
             and sl.created_at >= (select t from cut)
             and exists (
               select 1 from conversations c
               where c.organization_id = $1 and c.contact_id = sl.contact_id
-                and c.channel_session_id = $2::uuid and c.is_group = false))::int as blocked_sends,
+                and c.channel_session_id = $2::uuid))::int as blocked_sends,
        (select count(distinct sl.contact_id) from send_ledger sl
           where sl.organization_id = $1 and sl.status = 'accepted'
             and sl.created_at >= (select t from cut)
             and exists (
               select 1 from conversations c
               where c.organization_id = $1 and c.contact_id = sl.contact_id
-                and c.channel_session_id = $2::uuid and c.is_group = false))::int as sent_leads,
+                and c.channel_session_id = $2::uuid))::int as sent_leads,
        (select count(distinct sl.contact_id) from send_ledger sl
           where sl.organization_id = $1 and sl.status = 'accepted'
             and sl.created_at >= (select t from cut)
             and exists (
               select 1 from conversations c
               where c.organization_id = $1 and c.contact_id = sl.contact_id
-                and c.channel_session_id = $2::uuid and c.is_group = false)
+                and c.channel_session_id = $2::uuid)
             and exists (
               select 1 from event_log e
               where e.organization_id = $1 and e.event_type = 'ai_agent.dispatch_requested'
@@ -170,29 +184,90 @@ function pct(fraction: number): string {
   return `${(fraction * 100).toFixed(0)}%`;
 }
 
-/** Texto do diagnóstico do inbox_item (pt-br; SÓ taxas/contagens — PII jamais). */
-function diagnosisBody(reason: HoldReason, rates: SessionRates, k: HealthKnobs): string {
-  if (reason === 'go_live') {
-    return (
-      'Número novo aguardando liberação (go-live). Os disparos que o sistema começa — follow-up ' +
-      'e cadência de prospecção — nascem em espera por segurança: a fila retém, nada é perdido. ' +
-      'RESPONDER quem te escreveu continua funcionando normalmente. Resolva este item quando o ' +
-      'número estiver pronto para disparar.'
-    );
+/**
+ * O item que a trava de número novo abre na Central. É o ÚNICO sinal na tela de
+ * que os retornos automáticos do número pararam, e por isso nasce `warn`, não
+ * `info` (doc 109): no nível informação ele era o mais fácil de ignorar, e o
+ * texto antigo não dizia que nada saía. Traduzido pelo idioma da organização
+ * (título e corpo saem do banco como foram gravados, nunca por `t()` na tela).
+ */
+export const TITULO_DO_GO_LIVE = 'Número novo aguardando liberação (go-live)';
+// Uma linha só, sem `+`: a catraca do espanhol só resolve const de topo literal.
+export const CORPO_DO_GO_LIVE =
+  'Os retornos automáticos deste número estão parados até você liberar. Eles esperam na fila, nada é perdido, e voltam espaçados ao longo das horas seguintes. Responder quem te escreveu continua funcionando normalmente. Marque este item como resolvido quando o número estiver pronto para disparar.';
+
+// A mesma trava numa conexão de REDE SOCIAL (A3, parte 2): não é "número" nem tem telefone, e
+// "Número novo" na Central de quem conectou o Instagram dizia o contrário do que está acontecendo.
+// Duas consts de topo, uma linha cada, pelo mesmo motivo das de cima.
+export const TITULO_DO_GO_LIVE_DA_REDE = 'Conexão nova do {rede} aguardando liberação (go-live)';
+export const CORPO_DO_GO_LIVE_DA_REDE =
+  'Os retornos automáticos desta conexão do {rede} estão parados até você liberar. Eles esperam na fila, nada é perdido, e voltam espaçados ao longo das horas seguintes. Responder quem te escreveu continua funcionando normalmente. Marque este item como resolvido quando a conexão estiver pronta para disparar.';
+
+/**
+ * O texto do item de número novo. `rede` é a plataforma da sessão quando ela é uma conexão de
+ * rede social (`metadata.social_platform`); com ela, o nome da rede vem do catálogo
+ * (`SOCIAL_NETWORKS`) e o texto fala de CONEXÃO. Sem rede, ou com uma que o catálogo não conhece,
+ * é o texto de sempre: o número de WhatsApp não muda nem uma vírgula.
+ */
+export function textoDoGoLive(idioma: Idioma, rede?: string | null): { title: string; body: string } {
+  const conhecida = rede ? redeSocial(rede) : undefined;
+  if (conhecida) {
+    return {
+      title: preencher(traduzir(TITULO_DO_GO_LIVE_DA_REDE, idioma), { rede: conhecida.label }),
+      body: preencher(traduzir(CORPO_DO_GO_LIVE_DA_REDE, idioma), { rede: conhecida.label }),
+    };
   }
+  return { title: traduzir(TITULO_DO_GO_LIVE, idioma), body: traduzir(CORPO_DO_GO_LIVE, idioma) };
+}
+
+/**
+ * A plataforma da sessão (`metadata.social_platform`), ou `null` para quem não é rede social
+ * (o número de WhatsApp, sem a chave) e para a sessão que não existe.
+ * Roda no client e na transação do tick: um erro aqui aborta a transação (Postgres 25P02),
+ * então capturá-lo não deixaria o item ser gravado. Ele propaga como o de `idiomaDaOrg`; o
+ * tick é desfeito e o seguinte tenta de novo.
+ */
+export async function redeDaSessaoDoGoLive(
+  db: Pick<pg.PoolClient, 'query'>,
+  organizationId: string,
+  channelSessionId: string,
+): Promise<string | null> {
+  const { rows } = await db.query<{ rede: string | null }>(
+    `select metadata->>'social_platform' as rede
+       from channel_sessions where organization_id = $1 and id = $2`,
+    [organizationId, channelSessionId],
+  );
+  return rows[0]?.rede ?? null;
+}
+
+/**
+ * Texto do diagnóstico do inbox_item de saúde degradada, no idioma da
+ * organização (a Central mostra o texto como foi gravado; `pt-BR` é o de
+ * antes). SÓ taxas/contagens — PII jamais.
+ */
+function diagnosisBody(
+  reason: Exclude<HoldReason, 'go_live'>,
+  rates: SessionRates,
+  k: HealthKnobs,
+  idioma: Idioma = 'pt-BR',
+): string {
   if (reason === 'block_rate') {
     const rate = rates.totalSends > 0 ? rates.blockedSends / rates.totalSends : 0;
-    return (
-      `Bloqueios em ${pct(rate)} dos ${rates.totalSends} últimos envios do número ` +
-      `(limiar ${pct(k.blockRateThreshold)}). Outbound em espera automática — a fila retém, nada é perdido. ` +
-      'Verifique o número (possível queima do WhatsApp) e resolva este item para retomar.'
+    return preencher(
+      traduzir(
+        'Bloqueios em {taxa} dos {envios} últimos envios do número (limiar {limiar}). Outbound em espera automática — a fila retém, nada é perdido. Verifique o número (possível queima do WhatsApp) e resolva este item para retomar.',
+        idioma,
+      ),
+      { taxa: pct(rate), envios: rates.totalSends, limiar: pct(k.blockRateThreshold) },
     );
   }
   const rate = rates.sentLeads > 0 ? rates.respondedLeads / rates.sentLeads : 0;
-  return (
-    `Taxa de resposta em ${pct(rate)} (${rates.respondedLeads} de ${rates.sentLeads} leads contatados ` +
-    `responderam; piso ${pct(k.responseRateFloor)}). Outbound em espera automática — a fila retém. ` +
-    'Verifique a abordagem/o número e resolva este item para retomar.'
+  return preencher(
+    traduzir(
+      'Taxa de resposta em {taxa} ({responderam} de {contatados} leads contatados responderam; piso {piso}). Outbound em espera automática — a fila retém. Verifique a abordagem/o número e resolva este item para retomar.',
+      idioma,
+    ),
+    { taxa: pct(rate), responderam: rates.respondedLeads, contatados: rates.sentLeads, piso: pct(k.responseRateFloor) },
   );
 }
 
@@ -271,6 +346,14 @@ async function evaluateSession(
     const unhealthy = blockUnhealthy || responseUnhealthy;
     const degradeReason: HoldReason = blockUnhealthy ? 'block_rate' : 'response_rate';
 
+    const idiomaDaOrg = async (): Promise<Idioma> => {
+      const org = await client.query<{ locale: string | null }>(
+        'select locale from organizations where id = $1',
+        [tenantId],
+      );
+      return normalizarIdioma(org.rows[0]?.locale ?? null);
+    };
+
     const engageHold = async (reason: HoldReason): Promise<void> => {
       await client.query(
         `update channel_session_health
@@ -279,6 +362,14 @@ async function evaluateSession(
         [tenantId, channelSessionId, reason],
       );
       delta.held = 1;
+      const idioma = await idiomaDaOrg();
+      const item =
+        reason === 'go_live'
+          ? textoDoGoLive(idioma, await redeDaSessaoDoGoLive(client, tenantId, channelSessionId))
+          : {
+              title: traduzir('Saúde do número degradada — outbound em espera automática', idioma),
+              body: diagnosisBody(reason, rates, k, idioma),
+            };
       // inbox item 1× por episódio: só cria se não há item aberto do número (dedup).
       const ins = await client.query(
         `insert into agent_inbox_items (organization_id, kind, severity, title, body, ref_kind, ref_id)
@@ -289,11 +380,9 @@ async function evaluateSession(
          )`,
         [
           tenantId,
-          reason === 'go_live' ? 'info' : 'warn',
-          reason === 'go_live'
-            ? 'Número novo aguardando liberação (go-live)'
-            : 'Saúde do número degradada — outbound em espera automática',
-          diagnosisBody(reason, rates, k),
+          'warn',
+          item.title,
+          item.body,
           HEALTH_HOLD_REF_KIND,
           channelSessionId,
         ],
@@ -324,6 +413,20 @@ async function evaluateSession(
           [tenantId, channelSessionId],
         );
         delta.released = 1;
+      } else {
+        // Item aberto antes de o aviso subir para `warn`: reescrito UMA vez com o
+        // texto de hoje — quem atualiza com número ainda em aquecimento precisa
+        // ver que os retornos pararam. Depois disso o filtro `severity = 'info'`
+        // não casa mais nada.
+        const item = textoDoGoLive(
+          await idiomaDaOrg(),
+          await redeDaSessaoDoGoLive(client, tenantId, channelSessionId),
+        );
+        await client.query(
+          `update agent_inbox_items set severity = 'warn', title = $3, body = $4
+           where organization_id = $1 and ref_kind = $5 and ref_id = $2 and status = 'open' and severity = 'info'`,
+          [tenantId, channelSessionId, item.title, item.body, HEALTH_HOLD_REF_KIND],
+        );
       }
     } else if (row.health_hold_active) {
       // Já liberado alguma vez → circuito de degradação. Retomada:

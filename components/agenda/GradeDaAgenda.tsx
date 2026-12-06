@@ -20,15 +20,21 @@ import {
   celulaQueContem,
   horarioNaCelula,
   minutoSobY,
+  paradaMaisProxima,
+  paradaVizinha,
+  paradasDoFim,
   publicadoVizinho,
   razaoDoBloco,
+  razaoDoFim,
   type HorarioPublicado,
   type MotivoDaGradeTravada,
 } from "@/lib/agenda/grade-interativa";
+import { dividemQuemConduz } from "@/lib/agenda/responsaveis";
 import {
   SEMANAS_NA_VISAO_DE_MES,
   primeiroDiaDaVisaoDeMes,
 } from "@/lib/agenda/recorte-da-grade";
+import type { FechamentoDaGrade } from "@/lib/agenda/fechamentos-na-grade";
 import { diaLocalISO, instanteDe, partesNoFuso } from "@/lib/agenda/fuso";
 import { cn } from "@/lib/utils";
 import { useT } from "@/hooks/i18n/useT";
@@ -85,6 +91,61 @@ export interface InteracaoDaGrade {
    * em vez de remarcar em silêncio ou aproximar para o horário mais perto.
    */
   onArrastarPara?: (entrada: { id: string; instante: string | null; razao: string }) => void;
+  /**
+   * A borda de baixo de um card foi puxada (ou ajustada pelo teclado) e solta
+   * num fim DIFERENTE do original (#4450). `duracaoMin` nulo quer dizer que o
+   * fim não pode ser gravado — quem recebe RECUSA e diz `razao`, sem escrever.
+   * Ausente = a grade não oferece a borda.
+   */
+  onMudarDuracao?: (entrada: {
+    id: string;
+    duracaoMin: number | null;
+    razao: string;
+    /**
+     * O compromisso COMO ELE ERA quando a prévia nasceu. A prévia do teclado
+     * sobrevive a uma recarga da lista; sem isto, o `Enter` depois de um colega
+     * mudar o início aplicaria a duração ao início NOVO, com a revisão nova.
+     */
+    base: { revision?: number; comeca: string; termina: string };
+  }) => void;
+  /**
+   * O que OCUPA a agenda de cada responsável, para a prévia da borda — a lista
+   * SEM o filtro de profissional. Com o Bruno isolado, o card em que ele é
+   * convidado aparece, mas o compromisso seguinte da Ana (a responsável) não; a
+   * prévia diria "pode" e o PATCH voltaria recusado. Ausente = `agendamentos`.
+   */
+  ocupacao?: Agendamento[];
+}
+
+/**
+ * Onde a borda de baixo de um card está sendo proposta — o mesmo estado para
+ * ponteiro e teclado, como `PropostaDeRemarcacao`.
+ *
+ * Os minutos contam da meia-noite do dia do INÍCIO, e o fim pode passar de
+ * 1440: um compromisso que vira a noite tem o fim original como parada, e a
+ * conta não pode dobrá-lo de volta para o começo do dia.
+ */
+interface PropostaDeDuracao {
+  id: string;
+  /** `yyyy-MM-dd` da coluna onde o card está — o fantasma é desenhado nela. */
+  dia: string;
+  inicioMin: number;
+  /** A parada escolhida, em hora de PAREDE (minutos da régua desenhada). */
+  fimMin: number;
+  fimOriginalMin: number;
+  /** ISO do início e do fim proposto — o rótulo sai deles, no fuso da grade. */
+  comeca: string;
+  termina: string;
+  /**
+   * A duração REAL, `termina - comeca`. Não é `fimMin - inicioMin`: na virada
+   * do horário de verão a parede pula uma hora que o relógio não anda, e é este
+   * número que vai para o PATCH.
+   */
+  duracaoMin: number;
+  /** `""` quando o fim pode ser gravado; senão, a frase da recusa. */
+  razao: string;
+  /** O card de onde a prévia partiu — vai junto na entrega (ver `onMudarDuracao`). */
+  base: { revision?: number; comeca: string; termina: string };
 }
 
 /** Onde um card arrastado está sendo proposto — o mesmo estado para ponteiro e teclado. */
@@ -336,6 +397,113 @@ function CamadaDeMarcacao({
 }
 
 /**
+ * O pedaço de um fechamento que cai NESTE dia, em minutos do dia (`0..1440`), no
+ * fuso da grade.
+ *
+ * O fechamento chega em INSTANTES, já convertidos no fuso da jornada da pessoa
+ * (`lib/agenda/fechamentos-na-grade.ts`) — a grade não sabe que fuso é esse e
+ * não precisa saber. Aqui ele é só recortado pelas bordas do dia, como um
+ * compromisso seria: num fuso diferente do da organização um "dia todo" pode
+ * atravessar a meia-noite da grade e virar dois pedaços, um em cada coluna.
+ */
+function trechoNoDia(
+  f: FechamentoDaGrade,
+  dia: Date,
+  fuso: string,
+): { de: number; ate: number } | null {
+  const inicioDoDia = instanteDoMinuto(dia, 0, fuso).getTime();
+  const inicioDoSeguinte = instanteDoMinuto(addDays(dia, 1), 0, fuso).getTime();
+  const comeca = new Date(f.comeca).getTime();
+  const termina = new Date(f.termina).getTime();
+  if (!(termina > inicioDoDia && comeca < inicioDoSeguinte)) return null;
+  const de = comeca <= inicioDoDia ? 0 : minutoDoInstante(new Date(comeca), fuso);
+  const ate = termina >= inicioDoSeguinte ? 24 * 60 : minutoDoInstante(new Date(termina), fuso);
+  return ate > de ? { de, ate } : null;
+}
+
+/** "14:00–15:30", ou "o dia todo" quando o trecho cobre o dia inteiro da grade. */
+function rotuloDoTrecho(trecho: { de: number; ate: number }, t: (s: string) => string): string {
+  if (trecho.de === 0 && trecho.ate === 24 * 60) return t("o dia todo");
+  const hhmm = (m: number) =>
+    `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  return `${hhmm(trecho.de)}–${hhmm(trecho.ate)}`;
+}
+
+/**
+ * Hachura NEUTRA, com traço fino: diz "aqui não tem atendimento" sem parecer um
+ * compromisso (que tem fundo de trilha) nem a ocupação do Google (hachura larga,
+ * de bloco). Só tokens: o tema escuro troca as cores sem regra própria.
+ */
+const HACHURA_DO_FECHAMENTO =
+  "repeating-linear-gradient(135deg, var(--color-border) 0 1px, transparent 1px 7px), var(--color-surface-elevated)";
+
+/**
+ * A FAIXA FECHADA — o "Dias fora da rotina" desenhado na própria grade.
+ *
+ * Até aqui o fechamento só existia na lista das configurações e na AUSÊNCIA de
+ * horários: o dono fechava 14h–15h e a grade mostrava o mesmo vazio de sempre,
+ * sem nada que dissesse que aquele vazio era escolha dele (pedido real numa
+ * instalação em 02/11/2026: "isso aparece marcado com alguma cor?").
+ *
+ * ⚠️ NÃO INTERCEPTA O PONTEIRO. Os horários fechados já nascem desabilitados na
+ * camada de marcação (quem decide é a rota de horários livres, que conhece o
+ * fechamento); a faixa é só leitura por cima deles, e um card que caia ali —
+ * marcado antes do fechamento — continua clicável por cima dela.
+ *
+ * O comentário de `CamadaDeMarcacao` recusa pintar o vazio indisponível, e esta
+ * faixa não o contradiz: ela não pinta TODO horário sem oferta (fora da
+ * jornada, aviso mínimo, lotado), só o que alguém fechou de propósito — poucos
+ * trechos, cada um com nome.
+ */
+function FaixaFechada({
+  fechamento,
+  trecho,
+  pessoa,
+  mostrarQuem,
+}: {
+  fechamento: FechamentoDaGrade;
+  trecho: { de: number; ate: number };
+  pessoa: Pessoa | undefined;
+  /** Com duas pessoas ou mais na grade, a faixa diz DE QUEM é o fechamento. */
+  mostrarQuem: boolean;
+}) {
+  const t = useT();
+  const topo = Math.max(trecho.de, PRIMEIRA_HORA * 60);
+  const fim = Math.min(trecho.ate, (ULTIMA_HORA + 1) * 60);
+  // Fechamento todo fora da janela desenhada (22h–23h, por exemplo): não há
+  // onde pô-lo, e uma faixa de altura zero só confundiria o teste e o leitor.
+  if (fim <= topo) return null;
+  const texto = [t("Fechado"), mostrarQuem ? pessoa?.nome : null, fechamento.motivo]
+    .filter(Boolean)
+    .join(" · ");
+
+  return (
+    <div
+      data-testid={`fechamento-${fechamento.id}`}
+      data-responsavel={fechamento.responsavelId}
+      className="pointer-events-none absolute inset-x-0 overflow-hidden border-y border-border px-1.5 py-0.5"
+      style={{
+        top: pixelsDe(topo - PRIMEIRA_HORA * 60),
+        height: pixelsDe(fim - topo),
+        background: HACHURA_DO_FECHAMENTO,
+      }}
+    >
+      {mostrarQuem && pessoa && (
+        <span
+          aria-hidden
+          className="absolute inset-y-0 left-0 w-[3px]"
+          style={{ backgroundColor: corDaTrilha(pessoa.trilha) }}
+        />
+      )}
+      <span className="ml-1 block truncate text-[10px] font-semibold leading-4 text-text-muted">
+        {texto}
+        <span className="sr-only"> · {rotuloDoTrecho(trecho, t)}</span>
+      </span>
+    </div>
+  );
+}
+
+/**
  * O bloco de um agendamento dentro de um dia.
  *
  * A faixa lateral tem 3px, e não os 2px do card do funil, porque ali a cor diz
@@ -346,14 +514,28 @@ function CamadaDeMarcacao({
 function BlocoDeAgendamento({
   agendamento,
   pessoa,
+  convidados = [],
+  conduzem = [],
   onAbrir,
   fuso,
   coluna,
   colunas,
   arraste,
+  borda,
 }: {
   agendamento: Agendamento;
   pessoa: Pessoa | undefined;
+  /**
+   * QUEM MAIS FOI CONVIDADO (#4006) — pessoas da equipe, resolvidas pelo pai.
+   *
+   * O card responde de quem é o bloco (a faixa) e com quem é o atendimento (a
+   * segunda linha); sem esta linha, o compromisso em que a pessoa foi convidada
+   * era indistinguível de um compromisso dela. Vem como `Pessoa[]` já filtrada:
+   * id de quem saiu da equipe não vira nome inventado nem quebra o card.
+   */
+  convidados?: Pessoa[];
+  /** Quem conduz junto com o principal (#3067), com a mesma filtragem dos convidados. */
+  conduzem?: Pessoa[];
   onAbrir?: (id: string) => void;
   fuso: string;
   coluna: number;
@@ -373,6 +555,19 @@ function BlocoDeAgendamento({
     aoApontar: (e: React.PointerEvent<HTMLButtonElement>, a: Agendamento) => void;
     aoTeclar: (e: React.KeyboardEvent<HTMLButtonElement>, a: Agendamento) => void;
     /** Houve arraste de verdade: o clique que vem a seguir não deve abrir nada. */
+    moveu: () => boolean;
+  };
+  /**
+   * A BORDA DE BAIXO (#4450) — presente só quando ESTE card pode mudar de
+   * duração (ver `podeMudarDuracao` na grade). Ausente, não há alça: prometer o
+   * gesto num serviço, num desfecho já registrado ou num dia que acabou seria o
+   * controle decorativo de novo.
+   */
+  borda?: {
+    /** Este card está com uma proposta de duração aberta. */
+    ativo: boolean;
+    aoApontar: (e: React.PointerEvent<HTMLSpanElement>, a: Agendamento) => void;
+    aoTeclar: (e: React.KeyboardEvent<HTMLButtonElement>, a: Agendamento) => void;
     moveu: () => boolean;
   };
 }) {
@@ -405,12 +600,16 @@ function BlocoDeAgendamento({
       // arrastar um card para outro horário abriria o painel de remarcação por
       // cima da confirmação que o arraste acabou de pedir — duas perguntas na
       // tela ao mesmo tempo, e a de baixo é a que o usuário pediu.
-      onClick={doGoogle ? undefined : () => { if (!arraste?.moveu()) onAbrir?.(agendamento.id); }}
+      onClick={
+        doGoogle ? undefined : () => { if (!arraste?.moveu() && !borda?.moveu()) onAbrir?.(agendamento.id); }
+      }
       onPointerDown={
         arraste && !doGoogle && !cancelado ? (e) => arraste.aoApontar(e, agendamento) : undefined
       }
       onKeyDown={
-        arraste && !doGoogle && !cancelado ? (e) => arraste.aoTeclar(e, agendamento) : undefined
+        (arraste || borda) && !doGoogle && !cancelado
+          ? (e) => (borda ?? arraste)?.aoTeclar(e, agendamento)
+          : undefined
       }
       // "com" nesta tela significa QUEM SERÁ ATENDIDO — é o vocabulário do
       // próprio subtítulo ("O que está marcado, com quem, e quem atende"). O
@@ -423,10 +622,18 @@ function BlocoDeAgendamento({
       aria-label={`${agendamento.titulo}, ${rotuloHora(comeca, fuso)} ${t("às")} ${rotuloHora(termina, fuso)}${
         agendamento.quemSeraAtendido ? `, ${t("com")} ${agendamento.quemSeraAtendido}` : ""
       }${pessoa ? `, ${t("atendido por")} ${pessoa.nome}` : ""}${
-        doGoogle ? `, ${t("ocupado na agenda do Google")}` : ""
+        // Quem conduz junto e a equipe entram no rótulo SEMPRE, inclusive no
+        // compromisso curto em que a linha visível não cabe: é a única pista de
+        // que este bloco não é só do responsável para quem lê a agenda com leitor
+        // de tela (#4006, #3067).
+        conduzem.length > 0 ? `, ${t("conduz com")} ${conduzem.map((p) => p.nome).join(", ")}` : ""
+      }${convidados.length > 0
+        ? `, ${t("com a equipe")} ${convidados.map((p) => p.nome).join(", ")}`
+        : ""}${
+        doGoogle ? `, ${t("ocupado na agenda externa")}` : ""
       }`}
       className={cn(
-        "absolute flex flex-col items-start overflow-hidden rounded-sm px-1.5 py-0.5 text-left",
+        "group absolute flex flex-col items-start overflow-hidden rounded-sm px-1.5 py-0.5 text-left",
         "border border-border/60 transition-colors duration-fast ease-out",
         doGoogle ? "cursor-default" : "cursor-pointer hover:border-border-strong",
         // `grab` só quando remarcar é possível: o cursor é a única pista de que
@@ -452,7 +659,7 @@ function BlocoDeAgendamento({
         // Enquanto a proposta está aberta o card original esmaece e o fantasma
         // mostra onde ele cairia. Sumir com o original faria perder a
         // referência de onde ele estava — que é o que se desfaz ao cancelar.
-        arraste?.ativo && "opacity-40",
+        (arraste?.ativo || borda?.ativo) && "opacity-40",
       )}
       style={{
         top: pixelsDe(minutosDesdeOTopo(comeca, fuso)),
@@ -483,6 +690,47 @@ function BlocoDeAgendamento({
         <span className="ml-1 truncate text-[10px] leading-3 tabular-nums text-text-muted">
           {rotuloHora(comeca, fuso)}
           {agendamento.quemSeraAtendido ? ` · ${agendamento.quemSeraAtendido}` : ""}
+        </span>
+      )}
+      {conduzem.length > 0 && duracao >= 60 && (
+        <span
+          data-testid={`responsaveis-do-compromisso-${agendamento.id}`}
+          className="ml-1 truncate text-[10px] leading-3 text-text-muted"
+        >
+          {t("Conduz com:")} {conduzem.map((p) => p.nome).join(", ")}
+        </span>
+      )}
+      {convidados.length > 0 && duracao >= (conduzem.length > 0 ? 75 : 60) && (
+        /* 60min = 48px: cabe a terceira linha (16 + 12 + 12 + padding). Abaixo
+           disso o `overflow-hidden` do card cortaria o nome ao meio, e um nome
+           cortado é pior que nenhum — o rótulo acessível leva a lista inteira.
+           Com quem conduz também presente, sobe para 75 min: a linha de quem
+           conduz tem prioridade e a de convidados só cabe num card mais largo. */
+        <span
+          data-testid={`convidados-do-compromisso-${agendamento.id}`}
+          className="ml-1 truncate text-[10px] leading-3 text-text-muted"
+        >
+          {t("Com a equipe:")} {convidados.map((p) => p.nome).join(", ")}
+        </span>
+      )}
+      {borda && (
+        /* A ALÇA DA BORDA DE BAIXO (#4450). Só mouse, trackpad e caneta: o
+           DEDO segue arrastando o card inteiro, como sempre (a decisão de não
+           mexer no toque está no PR). Ela aparece quando HÁ um ponteiro fino
+           (`any-pointer`, não o principal: um tablet com mouse tem o toque como
+           principal), e o `pointerType` decide no `pointerdown` — o dedo cai no
+           arraste de sempre. */
+        <span
+          aria-hidden
+          data-testid={`alca-duracao-${agendamento.id}`}
+          title={t("Arraste para mudar a duração")}
+          onPointerDown={(e) => borda.aoApontar(e, agendamento)}
+          onClick={(e) => {
+            if (borda.moveu()) e.stopPropagation();
+          }}
+          className="absolute inset-x-0 bottom-0 z-10 hidden h-2 cursor-ns-resize items-end justify-center any-pointer-fine:flex"
+        >
+          <span className="mb-px h-0.5 w-6 rounded-full bg-transparent transition-colors duration-fast group-hover:bg-text-muted/60" />
         </span>
       )}
     </button>
@@ -577,11 +825,73 @@ function FantasmaDoArraste({
   );
 }
 
+/**
+ * O NOVO TAMANHO, antes de gravar — o fantasma da borda (#4450).
+ *
+ * Mesma linguagem do fantasma do arraste: tracejado na accent quando pode,
+ * no erro com o motivo quando não pode. O rótulo diz o intervalo e a conta em
+ * minutos, porque é isso que a pessoa está decidindo — "até que horas" e
+ * "quanto tempo" — e o encaixe de 15 em 15 não é visível só pelo ponteiro.
+ */
+function FantasmaDaDuracao({ proposta, fuso }: { proposta: PropostaDeDuracao; fuso: string }) {
+  const t = useT();
+  const valido = proposta.razao === "";
+  const minutos = proposta.duracaoMin;
+  return (
+    <div
+      data-testid="fantasma-da-duracao"
+      data-valido={valido}
+      data-duracao={minutos}
+      aria-hidden
+      className={cn(
+        "pointer-events-none absolute inset-x-0.5 z-20 rounded-sm border-2 border-dashed px-1.5 py-0.5",
+        valido ? "border-accent bg-accent-soft" : "border-error bg-error-bg",
+      )}
+      style={{
+        top: pixelsDe(proposta.inicioMin - PRIMEIRA_HORA * 60),
+        height: Math.max(pixelsDe(proposta.fimMin - proposta.inicioMin) - 2, 18),
+      }}
+    >
+      <span
+        className={cn(
+          "block text-[10px] font-semibold leading-4 tabular-nums text-text",
+          // O motivo da recusa QUEBRA a linha em vez de cortar: na semana a
+          // coluna é estreita, e é lendo o motivo que se ajusta o gesto.
+          valido ? "truncate" : "whitespace-normal break-words",
+        )}
+      >
+        {textoDaPropostaDeDuracao(proposta, fuso, t)}
+      </span>
+    </div>
+  );
+}
+
+/** O que a prévia diz — o mesmo texto no desenho e no anúncio do leitor de tela. */
+function textoDaPropostaDeDuracao(
+  proposta: PropostaDeDuracao,
+  fuso: string,
+  t: (s: string) => string,
+): string {
+  return proposta.razao === ""
+    ? `${rotuloHora(new Date(proposta.comeca), fuso)}–${rotuloHora(new Date(proposta.termina), fuso)} · ${proposta.duracaoMin} min`
+    : t(proposta.razao);
+}
+
+/** Dias de calendário entre duas chaves `yyyy-MM-dd` — sem fuso, só calendário. */
+function diasEntre(de: string, ate: string): number {
+  const utc = (k: string) => {
+    const [a = 1970, m = 1, d = 1] = k.split("-").map(Number);
+    return Date.UTC(a, m - 1, d);
+  };
+  return Math.round((utc(ate) - utc(de)) / 86_400_000);
+}
+
 function ColunaDeDia({
   dia,
   agora,
   fuso,
   agendamentos,
+  fechamentos,
   pessoas,
   onAbrir,
   destacado,
@@ -589,11 +899,14 @@ function ColunaDeDia({
   interacao,
   proposta,
   arrasteDoCard,
+  propostaDeDuracao,
+  bordaDoCard,
 }: {
   dia: Date;
   agora: Date;
   fuso: string;
   agendamentos: Agendamento[];
+  fechamentos: FechamentoDaGrade[];
   pessoas: Pessoa[];
   onAbrir?: (id: string) => void;
   destacado: boolean;
@@ -608,6 +921,13 @@ function ColunaDeDia({
   proposta?: PropostaDeRemarcacao | null;
   arrasteDoCard?: {
     aoApontar: (e: React.PointerEvent<HTMLButtonElement>, a: Agendamento) => void;
+    aoTeclar: (e: React.KeyboardEvent<HTMLButtonElement>, a: Agendamento) => void;
+    moveu: () => boolean;
+  };
+  propostaDeDuracao?: PropostaDeDuracao | null;
+  bordaDoCard?: {
+    pode: (a: Agendamento) => boolean;
+    aoApontar: (e: React.PointerEvent<HTMLSpanElement>, a: Agendamento) => void;
     aoTeclar: (e: React.KeyboardEvent<HTMLButtonElement>, a: Agendamento) => void;
     moveu: () => boolean;
   };
@@ -675,11 +995,31 @@ function ColunaDeDia({
             interacao={interacao}
           />
         )}
+        {/* Depois da camada de marcação e ANTES dos cards: a faixa cobre os
+            blocos (já desabilitados) e fica por baixo do que está marcado. */}
+        {fechamentos.map((f) => {
+          const trecho = trechoNoDia(f, dia, fuso);
+          return trecho ? (
+            <FaixaFechada
+              key={f.id}
+              fechamento={f}
+              trecho={trecho}
+              pessoa={pessoas.find((p) => p.id === f.responsavelId)}
+              mostrarQuem={pessoas.length > 1}
+            />
+          ) : null;
+        })}
         {repartirSobrepostos(doDia).map(({ agendamento, coluna, colunas }) => (
           <BlocoDeAgendamento
             key={agendamento.id}
             agendamento={agendamento}
             pessoa={pessoas.find((p) => p.id === agendamento.responsavelId)}
+            convidados={(agendamento.convidadosDaEquipe ?? [])
+              .map((id) => pessoas.find((p) => p.id === id))
+              .filter((p): p is Pessoa => p !== undefined)}
+            conduzem={(agendamento.responsaveis ?? [])
+              .map((id) => pessoas.find((p) => p.id === id))
+              .filter((p): p is Pessoa => p !== undefined)}
             onAbrir={onAbrir}
             fuso={fuso}
             coluna={coluna}
@@ -689,8 +1029,21 @@ function ColunaDeDia({
                 ? { ...arrasteDoCard, ativo: proposta?.id === agendamento.id }
                 : undefined
             }
+            borda={
+              bordaDoCard?.pode(agendamento)
+                ? {
+                    aoApontar: bordaDoCard.aoApontar,
+                    aoTeclar: bordaDoCard.aoTeclar,
+                    moveu: bordaDoCard.moveu,
+                    ativo: propostaDeDuracao?.id === agendamento.id,
+                  }
+                : undefined
+            }
           />
         ))}
+        {propostaDeDuracao && propostaDeDuracao.dia === chaveDoDia(dia) && (
+          <FantasmaDaDuracao proposta={propostaDeDuracao} fuso={fuso} />
+        )}
         {proposta && proposta.dia === chaveDoDia(dia) && (
           <FantasmaDoArraste
             proposta={proposta}
@@ -709,12 +1062,14 @@ function VisaoDeMes({
   agora,
   fuso,
   agendamentos,
+  fechamentos,
   pessoas,
 }: {
   ancora: Date;
   agora: Date;
   fuso: string;
   agendamentos: Agendamento[];
+  fechamentos: FechamentoDaGrade[];
   pessoas: Pessoa[];
 }) {
   const t = useT();
@@ -778,6 +1133,24 @@ function VisaoDeMes({
                 )}
               </div>
               <div className="space-y-0.5">
+                {/* O fechamento vem ANTES dos compromissos e não conta no "+N":
+                    é o estado do dia, não mais um item dele. */}
+                {fechamentos.flatMap((f) => {
+                  const trecho = trechoNoDia(f, d, fuso);
+                  if (!trecho) return [];
+                  return [
+                    <div
+                      key={`fechamento-${f.id}`}
+                      data-testid={`fechamento-mes-${f.id}`}
+                      className="truncate rounded-sm px-1 py-0.5 text-[10px] leading-4 text-text-muted"
+                      style={{ background: HACHURA_DO_FECHAMENTO }}
+                    >
+                      {trecho.de === 0 && trecho.ate === 24 * 60
+                        ? t("Fechado")
+                        : `${rotuloDoTrecho(trecho, t)} ${t("Fechado")}`}
+                    </div>,
+                  ];
+                })}
                 {doDia.slice(0, 2).map((c) => {
                   const trilha = pessoas.find((p) => p.id === c.responsavelId)?.trilha ?? 1;
                   return (
@@ -826,6 +1199,7 @@ export function GradeDaAgenda({
   fuso,
   pessoas,
   agendamentos,
+  fechamentos = [],
   onAbrirAgendamento,
   interacao,
   className,
@@ -852,12 +1226,18 @@ export function GradeDaAgenda({
   agora: Date;
   pessoas: Pessoa[];
   agendamentos: Agendamento[];
+  /**
+   * As faixas fechadas em "Dias fora da rotina", já em instantes e já filtradas
+   * pela mesma pessoa que os agendamentos. Ausente = nenhuma (a vitrine).
+   */
+  fechamentos?: FechamentoDaGrade[];
   onAbrirAgendamento?: (id: string) => void;
   /** Ausente = grade só de leitura, como a vitrine a monta. Ver `InteracaoDaGrade`. */
   interacao?: InteracaoDaGrade;
   className?: string;
 }) {
   const dias = visao === "dia" ? [ancora] : diasDaSemanaDe(ancora);
+  const t = useT();
 
   const gradeRef = React.useRef<HTMLDivElement>(null);
   const [proposta, setProposta] = React.useState<PropostaDeRemarcacao | null>(null);
@@ -1052,8 +1432,287 @@ export function GradeDaAgenda({
     [interacao, proposta, montarProposta, limites.primeiro, limites.ultimo, fuso],
   );
 
+  // ─── A BORDA DE BAIXO: mudar a duração (#4450) ─────────────────────────
+  const [propostaDeDuracao, setPropostaDeDuracao] = React.useState<PropostaDeDuracao | null>(null);
+  /** O gesto da borda em curso — numa ref pelo mesmo motivo de `gesto`. */
+  const gestoDaBorda = React.useRef<{ id: string; y0: number; moveu: boolean; terminou: boolean } | null>(
+    null,
+  );
+  /** Há um puxar da borda EM CURSO (a ref sobrevive um tique depois de soltar, para o `click`). */
+  const bordaEmCurso = () => gestoDaBorda.current !== null && !gestoDaBorda.current.terminou;
+  const onMudarDuracao = interacao?.onMudarDuracao;
+  const ocupacao = interacao?.ocupacao ?? agendamentos;
+
+  /**
+   * O RELÓGIO NA HORA DO GESTO, não o do último render.
+   *
+   * `agora` chega como prop e só muda quando a tela re-renderiza. Uma grade
+   * aberta há meia hora sem render nenhum julgaria "depois de agora" pelo
+   * relógio de meia hora atrás — e um fim que acabou de passar sairia verde.
+   * Daí `agora` + o tempo corrido desde que ele chegou: o teste continua
+   * injetando o relógio, e a tela real anda com o tempo.
+   */
+  const baseDoRelogio = React.useRef<{ agora: number; em: number | null }>({
+    agora: agora.getTime(),
+    em: null,
+  });
+  React.useEffect(() => {
+    baseDoRelogio.current = { agora: agora.getTime(), em: Date.now() };
+  }, [agora]);
+  const agoraNoGesto = React.useCallback(() => {
+    const b = baseDoRelogio.current;
+    return b.agora + (b.em === null ? 0 : Date.now() - b.em);
+  }, []);
+
+  /**
+   * As paradas possíveis do fim de um card, e de onde elas partem.
+   *
+   * As paradas são HORA DE PAREDE (é a régua desenhada); o instante de cada uma
+   * sai de `instanteDoMinuto`, no fuso da grade — nunca de "início + diferença de
+   * parede", que erra uma hora no dia da virada do horário de verão. O fim
+   * original é o instante REAL de `termina`, e na régua ele fica na posição de
+   * parede dele (dia seguinte = +1440), não em "início + duração".
+   */
+  const geometriaDoFim = React.useCallback(
+    (a: Agendamento) => {
+      const comeca = new Date(a.comeca);
+      const fimLido = new Date(a.termina);
+      const termina =
+        fimLido.getTime() > comeca.getTime() ? fimLido : new Date(comeca.getTime() + 15 * 60_000);
+      const dia = chaveDoDiaDoInstante(comeca, fuso);
+      const inicioMin = minutoDoInstante(comeca, fuso);
+      const fimOriginalMin =
+        diasEntre(dia, chaveDoDiaDoInstante(termina, fuso)) * 1440 + minutoDoInstante(termina, fuso);
+      const meioDia = new Date(`${dia}T12:00:00`);
+      const instanteDaParada = (m: number) =>
+        m === fimOriginalMin ? termina : instanteDoMinuto(meioDia, m, fuso);
+      // ⚠️ Na virada do horário de verão a parede e o relógio discordam: na
+      // primavera 02:45 não existe (vira 03:45, depois de 03:00); no outono 01:45
+      // existe duas vezes, e a conversão pode cair ANTES do início. Fica só a
+      // parada cujo instante anda para a frente, a pelo menos 15 minutos do
+      // início — nunca uma duração negativa, nunca o fim voltando ao descer.
+      const paradas: number[] = [];
+      let ultimo = comeca.getTime() + 15 * 60_000 - 1;
+      for (const m of paradasDoFim({ inicioMin, fimOriginalMin, limiteMin: limites.ultimo })) {
+        const instante = instanteDaParada(m).getTime();
+        if (m === fimOriginalMin || instante > ultimo) {
+          paradas.push(m);
+          ultimo = Math.max(ultimo, instante);
+        }
+      }
+      return { comeca, dia, inicioMin, fimOriginalMin, paradas, instanteDaParada };
+    },
+    [fuso, limites.ultimo],
+  );
+
+  /** A proposta para um fim — a mesma conta para o ponteiro e para o teclado. */
+  const montarPropostaDeDuracao = React.useCallback(
+    (a: Agendamento, fimMin: number): PropostaDeDuracao => {
+      const geo = geometriaDoFim(a);
+      const fim = geo.instanteDaParada(fimMin);
+      const original = fimMin === geo.fimOriginalMin;
+      // Quem ocupa é o que o servidor contaria (`exigeSemSobreposicao`): alguém que
+      // conduz os dois — principal ou adicional —, fora quem cancelou ou faltou.
+      // O colega ao lado na grade não é conflito, e a rota também não o vê.
+      const ocupado = ocupacao.some(
+        (b) =>
+          b.id !== a.id &&
+          dividemQuemConduz(a, b) &&
+          b.situacao !== "cancelled" &&
+          b.situacao !== "no_show" &&
+          new Date(b.comeca) < fim &&
+          new Date(b.termina) > geo.comeca,
+      );
+      return {
+        id: a.id,
+        dia: geo.dia,
+        inicioMin: geo.inicioMin,
+        fimMin,
+        fimOriginalMin: geo.fimOriginalMin,
+        comeca: geo.comeca.toISOString(),
+        termina: fim.toISOString(),
+        duracaoMin: Math.round((fim.getTime() - geo.comeca.getTime()) / 60_000),
+        base: { revision: a.revision, comeca: a.comeca, termina: a.termina },
+        // Voltar ao fim original é "não mudar nada": não há o que recusar.
+        razao: original
+          ? ""
+          : razaoDoFim({ passado: fim.getTime() <= agoraNoGesto(), ocupado }),
+      };
+    },
+    [ocupacao, agoraNoGesto, geometriaDoFim],
+  );
+
+  /**
+   * Este card oferece a borda?
+   *
+   * Não para: ocupação do Google e cancelado (já não se movem); serviço (a rota
+   * recusa `agenda_duracao_do_servico`); desfecho registrado — "realizado" e
+   * "faltou" são histórico, e mexer neles pela borda contornaria a regra de que
+   * o fim novo fica depois de agora; e o card sem NENHUM fim possível depois de
+   * agora (o dia que acabou), onde a alça só serviria para mostrar vermelho.
+   */
+  const podeMudarDuracao = React.useCallback(
+    (a: Agendamento) => {
+      if (!onMudarDuracao) return false;
+      if (a.origem === "google_sync" || a.duracaoFixa) return false;
+      if (a.situacao === "cancelled" || a.situacao === "completed" || a.situacao === "no_show") {
+        return false;
+      }
+      const geo = geometriaDoFim(a);
+      const ultima = geo.paradas[geo.paradas.length - 1] ?? geo.fimOriginalMin;
+      return geo.instanteDaParada(ultima).getTime() > agora.getTime();
+    },
+    [onMudarDuracao, geometriaDoFim, agora],
+  );
+
+  /** Entrega a proposta — ou nada, quando o fim é o original. */
+  const entregarDuracao = React.useCallback(
+    (p: PropostaDeDuracao) => {
+      if (p.fimMin === p.fimOriginalMin) return;
+      // O relógio de NOVO na entrega: a prévia do teclado pode ter ficado aberta
+      // enquanto o fim escolhido passava.
+      const razao =
+        p.razao === "" && new Date(p.termina).getTime() <= agoraNoGesto() ? "este horário já passou" : p.razao;
+      onMudarDuracao?.({
+        id: p.id,
+        duracaoMin: razao === "" ? p.duracaoMin : null,
+        razao,
+        base: p.base,
+      });
+    },
+    [onMudarDuracao, agoraNoGesto],
+  );
+
+  const aoApontarBorda = React.useCallback(
+    (e: React.PointerEvent<HTMLSpanElement>, a: Agendamento) => {
+      // O DEDO não puxa a borda: o evento segue para o card, que arrasta inteiro
+      // como sempre arrastou.
+      if (e.pointerType === "touch" || e.button !== 0 || !onMudarDuracao) return;
+      e.stopPropagation();
+      if (bordaEmCurso()) return;
+      const geo = geometriaDoFim(a);
+      const rolagem = gradeRef.current;
+      const rolagem0 = rolagem?.scrollTop ?? 0;
+      const ponteiro = e.pointerId;
+      const g = { id: a.id, y0: e.clientY, moveu: false, terminou: false, cancelado: false };
+      gestoDaBorda.current = g;
+      setProposta(null);
+      e.currentTarget.setPointerCapture?.(ponteiro);
+
+      // ⚠️ PELO DESLOCAMENTO, ancorado no fim original — não pela posição
+      // absoluta do ponteiro. A alça tem altura, e o card é desenhado 2px mais
+      // curto (e com no mínimo 15 minutos): pegar no meio dela já ficava 6px
+      // acima do fim, e voltar ao mesmo pixel encaixava em 14:15 e pedia
+      // confirmação de uma mudança que ninguém fez.
+      //
+      // A rolagem da grade ENTRA no deslocamento: rolar com o botão apertado
+      // muda a hora sob o ponteiro sem mudar o `clientY`.
+      const fimSob = (clientY: number) =>
+        paradaMaisProxima(
+          geo.paradas,
+          geo.fimOriginalMin +
+            ((clientY - g.y0 + (rolagem?.scrollTop ?? 0) - rolagem0) / ALTURA_DA_HORA) * 60,
+        );
+      const mover = (ev: PointerEvent) => {
+        // Só o ponteiro que começou o gesto: um dedo encostando na tela no meio
+        // do arraste do mouse não mexe na prévia nem a encerra.
+        if (ev.pointerId !== ponteiro || g.cancelado) return;
+        if (!g.moveu && Math.abs(ev.clientY - g.y0) < 3) return;
+        g.moveu = true;
+        setPropostaDeDuracao(montarPropostaDeDuracao(a, fimSob(ev.clientY)));
+      };
+      // Esc desfaz a prévia, como no teclado. O gesto segue até soltar o botão:
+      // o `click` que o `pointerup` dispara ainda não pode abrir o card.
+      const cancelar = (ev: KeyboardEvent) => {
+        if (ev.key !== "Escape") return;
+        ev.preventDefault();
+        g.cancelado = true;
+        setPropostaDeDuracao(null);
+      };
+      const soltar = (ev: PointerEvent) => {
+        if (ev.pointerId !== ponteiro) return;
+        g.terminou = true;
+        window.removeEventListener("pointermove", mover);
+        window.removeEventListener("pointerup", soltar);
+        window.removeEventListener("pointercancel", soltar);
+        window.removeEventListener("keydown", cancelar);
+        const p = g.moveu && !g.cancelado ? montarPropostaDeDuracao(a, fimSob(ev.clientY)) : null;
+        setPropostaDeDuracao(null);
+        // Como no arraste: a ref zera depois do `click` que o `pointerup` dispara.
+        setTimeout(() => {
+          gestoDaBorda.current = null;
+        }, 0);
+        if (p && ev.type === "pointerup") entregarDuracao(p);
+      };
+      window.addEventListener("pointermove", mover);
+      window.addEventListener("pointerup", soltar);
+      window.addEventListener("pointercancel", soltar);
+      window.addEventListener("keydown", cancelar);
+    },
+    [onMudarDuracao, geometriaDoFim, montarPropostaDeDuracao, entregarDuracao],
+  );
+
+  /**
+   * O teclado do card: `Alt+Shift+↑/↓` é a borda, `Alt+↑/↓/←/→` é o arraste.
+   *
+   * ⚠️ O Shift é conferido PRIMEIRO. `aoTeclar` olha só `altKey` e a seta, então
+   * `Alt+Shift+↓` cairia nele e moveria o card em vez de esticá-lo.
+   */
+  const aoTeclarNoCard = React.useCallback(
+    (e: React.KeyboardEvent<HTMLButtonElement>, a: Agendamento) => {
+      const atual = propostaDeDuracao?.id === a.id ? propostaDeDuracao : null;
+      if (e.altKey && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+        if (!podeMudarDuracao(a)) return;
+        e.preventDefault();
+        const geo = geometriaDoFim(a);
+        const fim = paradaVizinha(
+          geo.paradas,
+          atual ? atual.fimMin : geo.fimOriginalMin,
+          e.key === "ArrowDown" ? 1 : -1,
+        );
+        setProposta(null);
+        setPropostaDeDuracao(montarPropostaDeDuracao(a, fim));
+        return;
+      }
+      if (atual && e.key === "Enter") {
+        // `preventDefault`: `Enter` num `<button>` vira clique e abriria o painel.
+        e.preventDefault();
+        setPropostaDeDuracao(null);
+        entregarDuracao(atual);
+        return;
+      }
+      if (atual && e.key === "Escape") {
+        e.preventDefault();
+        setPropostaDeDuracao(null);
+        return;
+      }
+      if (e.altKey && e.key.startsWith("Arrow")) setPropostaDeDuracao(null);
+      aoTeclar(e, a);
+    },
+    [propostaDeDuracao, podeMudarDuracao, geometriaDoFim, montarPropostaDeDuracao, entregarDuracao, aoTeclar],
+  );
+
   const arrasteDoCard = interacao?.onArrastarPara
-    ? { aoApontar, aoTeclar, moveu: () => gesto.current?.moveu === true }
+    ? {
+        aoApontar: (e: React.PointerEvent<HTMLButtonElement>, a: Agendamento) => {
+          // Um gesto por vez: um dedo no card enquanto o mouse puxa a borda não
+          // vira um segundo arraste nem apaga a prévia da borda.
+          if (bordaEmCurso()) return;
+          setPropostaDeDuracao(null);
+          aoApontar(e, a);
+        },
+        aoTeclar: aoTeclarNoCard,
+        moveu: () => gesto.current?.moveu === true || gestoDaBorda.current?.moveu === true,
+      }
+    : undefined;
+
+  const bordaDoCard = onMudarDuracao
+    ? {
+        pode: podeMudarDuracao,
+        aoApontar: aoApontarBorda,
+        aoTeclar: aoTeclarNoCard,
+        moveu: () => gestoDaBorda.current?.moveu === true,
+      }
     : undefined;
 
   return (
@@ -1065,12 +1724,19 @@ export function GradeDaAgenda({
         className,
       )}
     >
+      {/* A prévia da borda em VOZ: o fantasma é desenho (`aria-hidden`), e quem
+          ajusta com Alt+Shift+setas pelo leitor de tela precisa ouvir até que
+          horas, quanto tempo — ou por que não dá. */}
+      <div role="status" aria-live="polite" className="sr-only" data-testid="anuncio-da-duracao">
+        {propostaDeDuracao ? textoDaPropostaDeDuracao(propostaDeDuracao, fuso, t) : ""}
+      </div>
       {visao === "mes" ? (
         <VisaoDeMes
           ancora={ancora}
           agora={agora}
           fuso={fuso}
           agendamentos={agendamentos}
+          fechamentos={fechamentos}
           pessoas={pessoas}
         />
       ) : (
@@ -1087,6 +1753,7 @@ export function GradeDaAgenda({
                 agora={agora}
                 fuso={fuso}
                 agendamentos={agendamentos}
+                fechamentos={fechamentos}
                 pessoas={pessoas}
                 onAbrir={onAbrirAgendamento}
                 destacado={visao === "semana" && chaveDoDia(d) === chaveDoDiaDoInstante(agora, fuso)}
@@ -1094,6 +1761,8 @@ export function GradeDaAgenda({
                 interacao={interacao}
                 proposta={proposta}
                 arrasteDoCard={arrasteDoCard}
+                propostaDeDuracao={propostaDeDuracao}
+                bordaDoCard={bordaDoCard}
               />
             ))}
           </div>

@@ -74,14 +74,33 @@ let rascunhosApagados: Array<{ id: string }> = [];
 vi.mock("@/lib/supabase/admin", () => ({
   createAdminClient: () => ({
     rpc: async () => respostaRpc,
+    // #5139: o dreno dos arquivos da abordagem lê o Storage depois de listar
+    // `organizations`; aqui a lista de organizações é VAZIA (este arquivo mede a
+    // poda), então o `list`/`remove` do bucket nunca é chamado.
+    storage: {
+      from: () => ({
+        list: async () => ({ data: [], error: null }),
+        remove: async () => ({ data: [], error: null }),
+      }),
+    },
     from: (tabela: string) => {
       tabelasLidas.push(tabela);
       const q: Record<string, unknown> = {
         eq: () => q,
         in: () => q,
         limit: () => q,
+        // #5139: `organizations`/`prospecting_campaigns` agora são lidas por
+        // `lerPaginado` (`.order().range()`) e respondem VAZIO — sem essas duas
+        // superfícies, o dreno viraria uma falha parcial inventada e derrubaria
+        // a rodada para 500 nos casos deste arquivo.
+        order: () => q,
+        range: () => q,
         then: (r: (v: unknown) => unknown) =>
-          Promise.resolve({ data: contatosAnonimizados, error: null }).then(r),
+          Promise.resolve(
+            tabela === "organizations" || tabela === "prospecting_campaigns"
+              ? { data: [], error: null, count: 0 }
+              : { data: contatosAnonimizados, error: null },
+          ).then(r),
       };
       // A superfície do DELETE da décima poda: `.delete().lt().select().order().limit()`.
       // O dublê recusa `limit` sem `order` antes, como o PostgREST 12.2 recusa
@@ -361,7 +380,7 @@ describe("podarHistorico — o laço de lotes", () => {
     expect(chamadas.some((c) => c.nome === "fn_expurgar_espelho_da_agenda")).toBe(true);
   });
 
-  it("erro em TODOS os drenos: as 14 do rpc + mídia + rascunhos entram nomeadas, sem lançar", async () => {
+  it("erro em TODOS os drenos: as do rpc + mídia + rascunhos entram nomeadas, sem lançar", async () => {
     const db: PodaDb = {
       async rpc(nome) {
         return { data: null, error: { message: `permission denied for function ${nome}` } };
@@ -375,8 +394,10 @@ describe("podarHistorico — o laço de lotes", () => {
     };
     const r = await podarHistorico(db, {});
 
-    // 16 drenos: 14 pelo rpc + a mídia + a décima poda (o DELETE do admin).
-    expect(r.falhas).toHaveLength(16);
+    // 19 drenos: 17 pelo rpc (o 15º é o aviso de agendamento, 0753; o 16º é o
+    // traço do turno, 0778; o 17º as chaves de idempotência, 9506) + a mídia +
+    // a décima poda (o DELETE do admin).
+    expect(r.falhas).toHaveLength(19);
     expect(r.falhas.some((f) => f.includes("conversation_drafts"))).toBe(true);
     expect(r.falhas.some((f) => f.includes("fn_enfileirar_midia_vencida"))).toBe(true);
     expect(r.jobs_apagados).toBe(0);
@@ -430,8 +451,8 @@ describe("podarHistorico — o laço de lotes", () => {
     };
     const r = await podarHistorico(db, {});
 
-    // Só os 14 drenos do rpc falham nesta rodada (mídia e rascunhos vão bem).
-    expect(r.falhas).toHaveLength(14);
+    // Só os 17 drenos do rpc falham nesta rodada (mídia e rascunhos vão bem).
+    expect(r.falhas).toHaveLength(17);
     for (const f of r.falhas) expect(f.length).toBeLessThanOrEqual(300);
   });
 });
@@ -555,6 +576,10 @@ describe("houveEfeito — as duas direções", () => {
     espelho_apagado: 0,
     // Quarta poda (migration 0190): os nonces de OAuth do Google já queimados.
     nonces_apagados: 0,
+    // As chaves de idempotência vencidas (migration 9506, #1613).
+    chaves_de_idempotencia_apagadas: 0,
+    lotes_chaves_de_idempotencia: 0,
+    chaves_de_idempotencia_tem_resto: false,
     lotes_espelho: 0,
     espelho_tem_resto: false,
     retencao_fila_dias: RETENCAO_FILA_DIAS_PADRAO,
@@ -574,6 +599,9 @@ describe("houveEfeito — as duas direções", () => {
     avisos_de_caso_apagados: 0,
     lotes_avisos_de_caso: 0,
     avisos_de_caso_tem_resto: false,
+    avisos_de_agendamento_apagados: 0,
+    lotes_avisos_de_agendamento: 0,
+    avisos_de_agendamento_tem_resto: false,
     retencao_aviso_de_caso_dias: RETENCAO_AVISO_DE_CASO_DIAS_PADRAO,
     // Oitava poda (migration 0408): o candidato de prospecção vencido.
     prospeccao_apagada: 0,
@@ -619,6 +647,19 @@ describe("houveEfeito — as duas direções", () => {
     lotes_checkpoints: 0,
     checkpoints_tem_resto: false,
     retencao_checkpoints_dias: 180,
+    // Décima sétima poda (migration 0778, issue #3201): o traço do turno.
+    tracos_apagados: 0,
+    lotes_tracos: 0,
+    tracos_tem_resto: false,
+    retencao_traco_dias: 400,
+    // Décima oitava etapa (issue #5139): o arquivo órfão da primeira abordagem,
+    // removido do Storage. Não é poda de banco — mas é mutação e precisa de
+    // trilha como qualquer DELETE (por isso entra em `houveEfeito`).
+    arquivos_orfaos_da_abordagem_removidos: 0,
+    arquivos_orfaos_da_abordagem_bytes: 0,
+    arquivos_orfaos_da_abordagem_trilha: [] as Array<{ caminho: string; bytes: number | null }>,
+    // #5331: quantos caminhos não couberam na trilha (aqui, nenhum).
+    arquivos_orfaos_da_abordagem_caminhos_omitidos: 0,
     avisos: [] as string[],
     falhas: [] as string[],
   };
@@ -654,6 +695,13 @@ describe("houveEfeito — as duas direções", () => {
     expect(houveEfeito({ ...base, rascunhos_apagados: 1 })).toBe(true);
   });
 
+  it("...e apagou traço do turno vencido → TAMBÉM audita (0778, #3201)", () => {
+    // A mesma lição das anteriores: a poda entra no laço e em `houveEfeito` no
+    // MESMO commit. O traço é metadado do turno (não é texto de cliente), mas é
+    // a trilha do que o agente FEZ — apagar sem registro é encolhimento.
+    expect(houveEfeito({ ...base, tracos_apagados: 1 })).toBe(true);
+  });
+
   it("...e apagou candidato ao golden set vencido → TAMBÉM audita (0428)", () => {
     // A décima primeira poda entra em `houveEfeito` no MESMO commit em que
     // entra no laço — a mesma lição das dez anteriores: o predicado esquecido
@@ -687,6 +735,7 @@ describe("houveEfeito — as duas direções", () => {
     // As seis anteriores já mostram que esquecer o predicado é o modo de falha
     // natural aqui — e ele é mudo: a rodada apaga e não deixa registro.
     expect(houveEfeito({ ...base, avisos_de_caso_apagados: 1 })).toBe(true);
+    expect(houveEfeito({ ...base, avisos_de_agendamento_apagados: 1 })).toBe(true);
   });
 
   it("...e apagou espelho da agenda → TAMBÉM audita (migration 0187)", () => {
@@ -695,6 +744,13 @@ describe("houveEfeito — as duas direções", () => {
     // parar de auditar —, e um efeito novo que não entra em `houveEfeito` é
     // exatamente o silêncio que ela proíbe.
     expect(houveEfeito({ ...base, espelho_apagado: 1 })).toBe(true);
+  });
+
+  it("...e removeu arquivo órfão da abordagem → TAMBÉM audita (#5139)", () => {
+    // A etapa nova não é poda de banco: apaga OBJETO do Storage. Sem esta linha
+    // em `houveEfeito`, um dia em que só ela agiu seria indistinguível de "nada
+    // a fazer" — e a remoção de um arquivo não deixaria rastro nenhum.
+    expect(houveEfeito({ ...base, arquivos_orfaos_da_abordagem_removidos: 1 })).toBe(true);
   });
 });
 

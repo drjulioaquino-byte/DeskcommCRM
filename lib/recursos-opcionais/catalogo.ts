@@ -29,13 +29,15 @@
  * Os textos são a CHAVE em português do dicionário (`lib/i18n/dicionario.ts`);
  * quem desenha passa por `t()`/`traduzir()`.
  */
-import type { Role } from "@/lib/auth/types";
-import { MODULOS_OPCIONAIS, MODULOS_OPCIONAIS_POR_FLAG, MODULOS_SO_DA_INSTALACAO, type ModuloOpcional } from "@/lib/instalacao/modulos";
+import { type Role, visibilidadeRestritaAoAtendente } from "@/lib/auth/types";
+import { MODULOS_AINDA_NAO_LIGAVEIS, MODULOS_OPCIONAIS, MODULOS_OPCIONAIS_POR_FLAG, MODULOS_SO_DA_INSTALACAO, type ModuloOpcional } from "@/lib/instalacao/modulos";
+import { moduloDoCatalogo } from "@/lib/modulos/catalogo";
 import { NAV_CATALOG, type NavMetadata } from "@/lib/navigation/catalogo";
 import { vendaPeloCanalLigada } from "@/lib/conversoes/venda-pelo-canal";
+import { bloqueioDeChamadasLigado } from "@/lib/organizacao/bloqueio-de-chamadas";
 import { lerConfigDoJev } from "@/lib/ai/decisao/config";
 import { capacidadesLigadas, type CapacidadeDaOrganizacao } from "@/lib/organizacao/capacidades";
-import { conversaFicaComQuemAtendeu } from "@/lib/schemas/routing";
+import { assumirPreencheCarteira, conversaFicaComQuemAtendeu } from "@/lib/schemas/routing";
 import { configAssinatura } from "@/lib/messaging/assinatura";
 
 /** Quem decide: o servidor inteiro, a empresa, cada agente, ou o arquivo do servidor. */
@@ -58,6 +60,13 @@ export interface FontesDeEstado {
   settings: Record<string, unknown> | null;
   /** Detecção dos recursos do servidor, por `id`. Ausente/`null` = não detectado. */
   servidor: Readonly<Record<string, boolean | null>>;
+  /**
+   * A telefonia está em uso NESTA organização (#1290) — o mesmo sinal que decide
+   * o item Chamadas no menu (`lib/telefonia/em-uso.ts`): o tronco SIP salvo.
+   * `null` = não lido. Booleano porque a leitura compartilhada falha fechada e
+   * não distingue "desligada" de "não li" — igual a `modulosLigados()`.
+   */
+  telefonia: boolean | null;
 }
 
 export interface RecursoOpcional {
@@ -114,6 +123,7 @@ const TEXTO_DO_MODULO: Record<ModuloOpcional, { nome: string; oQueFaz: string }>
     nome: "Empresas e pessoas (venda para empresas)",
     oQueFaz: "Cadastro de empresas por CNPJ, das pessoas que decidem nelas e importação de planilha.",
   },
+  cadencias: { nome: "Cadências de e-mail", oQueFaz: "Sequências de e-mail opcionais por negócio, com descadastro e rastreio autorizado." },
   honorarios: {
     nome: "Honorários",
     oQueFaz: "Contratos de honorários com parcelas e o controle do que já foi pago.",
@@ -125,6 +135,22 @@ const TEXTO_DO_MODULO: Record<ModuloOpcional, { nome: string; oQueFaz: string }>
     nome: "Comandas",
     oQueFaz: "A comanda do atendimento: itens, forma de pagamento, comissões e fidelidade.",
   },
+  catalogo_servicos: {
+    nome: "Catálogo de serviços",
+    oQueFaz: "Itens do catálogo que são serviço, com variações, prazo e sinal — e o agente responde com esses valores.",
+  },
+  lista_de_espera: {
+    nome: "Lista de espera da agenda",
+    oQueFaz: "Quando um horário abre, a vaga é oferecida a uma pessoa por vez, entre quem aceitou ser avisado.",
+  },
+  amigo: {
+    nome: "Amigo (sistema de clínicas)",
+    oQueFaz: "A agenda passa a usar o sistema de clínicas Amigo: pacientes, vagas e consultas vêm de lá, e a IA marca pelo Amigo.",
+  },
+  ouvidoria: {
+    nome: "Ouvidoria",
+    oQueFaz: "Reclamações, denúncias, elogios e sugestões com protocolo próprio, lidas só por administradores e fora do funil.",
+  },
   cobranca: {
     nome: "Cobrança dos seus clientes",
     oQueFaz: "Você cria planos e cobra as empresas desta instalação, com teste grátis e suspensão de quem não paga.",
@@ -133,6 +159,72 @@ const TEXTO_DO_MODULO: Record<ModuloOpcional, { nome: string; oQueFaz: string }>
     nome: "Login do Codex por assinatura",
     oQueFaz:
       "Conecta a assinatura do ChatGPT (o mesmo login do Codex): cada empresa conecta a própria conta, em Credenciais, com a chave de API da mesma empresa como reserva. Desligado por padrão.",
+  },
+  setores: {
+    nome: "Setores de atendimento",
+    oQueFaz:
+      "Agrupa os atendentes da Equipe por área e distribui as conversas que têm setor definido entre quem atende aquela área, dentro do horário do setor. Conversa sem setor continua indo pelo número, como antes.",
+  },
+  avisos: {
+    nome: "Avisos para a equipe",
+    oQueFaz: "O administrador da empresa escreve um aviso e ele chega como notificação nos aparelhos da equipe.",
+  },  conferir_whatsapp: {
+    nome: "Conferir WhatsApp na prospecção",
+    oQueFaz: "Antes de abordar, pergunta ao WhatsApp se o telefone da empresa achada tem conta, e tira da abordagem quem não tem.",
+  },
+  mcp_por_agente: {
+    nome: "Ferramentas externas por agente",
+    oQueFaz:
+      "Cada agente conecta os próprios servidores de ferramentas externas, e o cliente pode autorizar, pela conversa, o acesso à conta dele num sistema de terceiro.",
+  },
+  cold_call: {
+    nome: "Cold Call (fila de ligações)",
+    oQueFaz: "Uma fila para ligar para uma lista de leads, um por vez, com roteiro e o resultado de cada ligação movendo o lead no funil.",
+  },
+  status_whatsapp: {
+    nome: "Status do WhatsApp por integração",
+    oQueFaz: "Publica uma imagem no Status de um número conectado por QR Code, a pedido de um sistema conectado ao servidor MCP, para uma lista de contatos ou para todos.",
+  },
+  painel_atendimento: {
+    nome: "Painel de atendimento",
+    oQueFaz: "Uma tela com três colunas, por número: quem espera resposta, quem está em atendimento e quem foi atendido hoje.",
+  },
+  reservas_de_lugar: {
+    nome: "Reservas de lugar",
+    oQueFaz: "A agenda reserva um lugar, como sala, mesa, camarote ou quadra, com capacidade em pessoas, e a reserva escolhe qual lugar.",
+  },
+  link_de_pagamento: {
+    nome: "Link de pagamento na conversa",
+    oQueFaz:
+      "O valor a cobrar é registrado numa conversa pela API, em /api/v1/conversations/[id]/pagamentos (uma integração; ainda não há botão na tela), e a resposta traz um endereço para colar no link de pagamento; quando o cliente paga, o provedor avisa e o negócio vai para ganho.",
+  },
+  canal_bot: {
+    nome: "Robô de mensagens (@BotFather)",
+    oQueFaz: "Cada empresa conecta em Conexões um robô criado no @BotFather, e as conversas privadas com ele chegam ao Inbox.",
+  },
+  canal_webchat: {
+    nome: "Chat no site",
+    oQueFaz: "Cada empresa cola um chat na página do próprio site, e as conversas que começam nele chegam ao Inbox.",
+  },
+  campanha_por_email: {
+    nome: "Campanha por e-mail (em construção)",
+    oQueFaz: "A base da campanha por e-mail: assunto, corpo e público. Ainda não pode ser ligada, porque falta o envio com descadastro.",
+  },
+  revisao_por_km: {
+    nome: "Revisão por quilometragem",
+    oQueFaz: "O km informado no negócio vira a data prevista da próxima revisão, no campo de data que o funil escolheu.",
+  },  agencias: {
+    nome: "Agências administram clientes",
+    oQueFaz: "Uma empresa-agência cria as empresas dos clientes dela e entra nelas para administrar, sem login separado em cada uma; tudo o que faz lá fica registrado com o nome da agência.",
+  },
+  catalogo_por_feed: {
+    nome: "Catálogo sincronizado por feed",
+    oQueFaz:
+      "O catálogo acompanha sozinho o feed que o sistema de estoque da revenda publica: a cada 2 horas cria, atualiza e desativa produtos, sem apagar nenhum.",
+  },
+  menu_de_atendimento: {
+    nome: "Menu de atendimento sem IA",
+    oQueFaz: "A primeira mensagem recebe um menu com opções numeradas e o cliente escolhe por número — fila, pessoa ou arquivo — sem nenhuma resposta gerada por IA.",
   },
 };
 
@@ -145,16 +237,23 @@ export function portaDoModuloNaEmpresa(modulo: ModuloOpcional): { href: string; 
   return porta ? { href: porta.href, minRole: porta.minRole } : null;
 }
 
-const MODULOS: RecursoOpcional[] = MODULOS_OPCIONAIS.map((modulo) => ({
+const porFlag = (modulo: ModuloOpcional) => (MODULOS_OPCIONAIS_POR_FLAG as readonly ModuloOpcional[]).includes(modulo);
+
+/** Módulo de tabela (ADR-0002) fora de `CATALOGO_DE_MODULOS` não se instala ainda
+ * (`instalarModulo` o recusa): a linha mandaria a `/admin/modulos`, onde ele não está.
+ * A linha volta sozinha quando o slug entra no catálogo. */
+function moduloTemLinha(modulo: ModuloOpcional): boolean {
+  return porFlag(modulo) || moduloDoCatalogo(modulo) !== undefined;
+}
+
+const MODULOS: RecursoOpcional[] = MODULOS_OPCIONAIS.filter(moduloTemLinha).map((modulo) => ({
   id: `modulo:${modulo}`,
   ...TEXTO_DO_MODULO[modulo],
   nivel: "instalacao" as const,
   padrao: "desligado" as const,
   quemDecide: "dono_do_servidor" as const,
   // Módulo por chave liga em /admin/sistema; módulo de tabela (ADR-0002) se instala em /admin/modulos.
-  href: (MODULOS_OPCIONAIS_POR_FLAG as readonly ModuloOpcional[]).includes(modulo)
-    ? "/admin/sistema"
-    : "/admin/modulos",
+  href: porFlag(modulo) ? "/admin/sistema" : "/admin/modulos",
   modulo,
   ler: (f: FontesDeEstado): EstadoDoRecurso =>
     f.modulos === null ? "nao_lido" : f.modulos.includes(modulo) ? "ligado" : "desligado",
@@ -239,6 +338,17 @@ const DO_SERVIDOR: RecursoOpcional[] = [
     href: "/admin/google",
     comoLigar: "Cadastre o app do Google na tela Google Agenda.",
     ler: peloServidor("google_agenda"),
+  },
+  {
+    id: "microsoft_agenda",
+    nome: "Agenda do Outlook",
+    oQueFaz: "Cada pessoa conecta a própria agenda do Outlook, e o horário ocupado lá não é oferecido aqui.",
+    nivel: "servidor",
+    padrao: "desligado",
+    quemDecide: "dono_do_servidor",
+    href: "/admin/microsoft",
+    comoLigar: "Cadastre o aplicativo da Microsoft na tela Agenda do Outlook.",
+    ler: peloServidor("microsoft_agenda"),
   },
   {
     id: "meta",
@@ -330,10 +440,10 @@ const DO_SERVIDOR: RecursoOpcional[] = [
     nome: "Notificação com a aba fechada",
     oQueFaz: "Os alertas chegam na bandeja do computador mesmo com o sistema fechado.",
     nivel: "servidor",
-    padrao: "desligado",
+    padrao: "ligado",
     quemDecide: "dono_do_servidor",
     href: null,
-    comoLigar: "No arquivo de ambiente, o par VAPID_PUBLIC_KEY e VAPID_PRIVATE_KEY.",
+    comoLigar: "Nasce pronto pelo kit de instalação, mas só funciona em endereço com https (em http://IP nenhum navegador entrega o aviso com o sistema fechado). Se aparecer desligado, rode no servidor: bash hostgator-setup-kit/update.sh",
     ler: peloServidor("web_push"),
   },
   {
@@ -350,6 +460,7 @@ const DO_SERVIDOR: RecursoOpcional[] = [
 ];
 
 const DA_EMPRESA: RecursoOpcional[] = [
+  { id: "cadencias_da_empresa", nome: "Cadências de e-mail da empresa", oQueFaz: "Sequências opcionais com inscrição manual e descadastro, usando o e-mail da instalação.", nivel: "organizacao", padrao: "desligado", quemDecide: "admin", href: "/app/settings/cadencias", modulo: "cadencias", capacidade: "cadencias", ler: (f) => f.settings === null || f.modulos === null ? "nao_lido" : capacidadesLigadas(f.settings, f.modulos).includes("cadencias") ? "ligado" : "desligado" },
   {
     id: "conversa_fica_com_quem_atendeu",
     nome: "A conversa fica com quem atendeu",
@@ -359,6 +470,16 @@ const DA_EMPRESA: RecursoOpcional[] = [
     quemDecide: "manager",
     href: "/app/settings/atendimento",
     ler: peloSettings((s) => conversaFicaComQuemAtendeu(s)),
+  },
+  {
+    id: "assumir_preenche_carteira",
+    nome: "Assumir a conversa dá a carteira ao cliente sem dono",
+    oQueFaz: "Quem assume a conversa de um cliente sem carteira passa a ser o dono dele.",
+    nivel: "organizacao",
+    padrao: "desligado",
+    quemDecide: "manager",
+    href: "/app/settings/atendimento",
+    ler: peloSettings((s) => assumirPreencheCarteira(s)),
   },
   {
     id: "ia_volta_sozinha",
@@ -378,7 +499,7 @@ const DA_EMPRESA: RecursoOpcional[] = [
     padrao: "desligado",
     quemDecide: "manager",
     href: "/app/settings/atendimento",
-    ler: peloSettings((s) => s.visibility_mode === "own" || s.visibility_mode === "own_and_unassigned"),
+    ler: peloSettings((s) => visibilidadeRestritaAoAtendente(s.visibility_mode)),
   },
   {
     id: "assinatura_do_emissor",
@@ -461,6 +582,17 @@ const DA_EMPRESA: RecursoOpcional[] = [
     ler: peloSettings((s) => objeto(s.crm)?.cliente_pela_agenda === true),
   },
   {
+    id: "cliente_pela_venda",
+    nome: "Quem já comprou volta pelo funil de clientes",
+    oQueFaz:
+      "Contato com negócio ganho e nenhum aberto entra no funil de clientes, não no de captação.",
+    nivel: "organizacao",
+    padrao: "desligado",
+    quemDecide: "admin",
+    href: "/app/settings/atendimento",
+    ler: peloSettings((s) => objeto(s.crm)?.cliente_pela_venda === true),
+  },
+  {
     id: "colegas_mexem_na_agenda",
     nome: "Atendentes podem mexer na agenda dos colegas",
     oQueFaz: "Qualquer atendente marca e remarca na agenda de outro.",
@@ -470,6 +602,16 @@ const DA_EMPRESA: RecursoOpcional[] = [
     href: "/app/settings/tenant/agenda",
     // Mesma régua do banco (`fn_colegas_podem_mexer_na_agenda`): só o `false` explícito desliga.
     ler: peloSettings((s) => s.colegas_podem_mexer_na_agenda !== false),
+  },
+  {
+    id: "conta_de_email_da_empresa",
+    nome: "Conta de e-mail da empresa",
+    oQueFaz:
+      "Os e-mails das automações saem pela conta Resend da empresa, com o endereço dela. Convites, recuperação de senha e LGPD continuam no envio do sistema.",
+    nivel: "organizacao",
+    padrao: "desligado",
+    quemDecide: "admin",
+    href: "/app/settings/marca",
   },
   {
     id: "aviso_no_whatsapp",
@@ -528,6 +670,16 @@ const DA_EMPRESA: RecursoOpcional[] = [
     padrao: "desligado",
     quemDecide: "admin",
     href: "/app/settings/security",
+  },
+  {
+    id: "bloqueio_de_chamadas",
+    nome: "Bloquear chamadas recebidas",
+    oQueFaz: "Recusa sozinha a ligação de voz que chega no WhatsApp dos números da empresa.",
+    nivel: "organizacao",
+    padrao: "desligado",
+    quemDecide: "admin",
+    href: "/app/settings/security",
+    ler: peloSettings(bloqueioDeChamadasLigado),
   },
   {
     id: "tronco_sip",
@@ -601,6 +753,49 @@ const DA_EMPRESA: RecursoOpcional[] = [
     href: "/app/extensions",
   },
   {
+    /**
+     * O par da empresa para a telefonia (#1290), no molde de
+     * `propostas_da_empresa`: `telefonia_sip` é o profile do servidor, que o app
+     * não lê; ESTA linha é o que a empresa fez — salvou o tronco em
+     * `/app/settings/voip-trunk`. É o mesmo sinal que o menu lê para mostrar (ou
+     * esconder) Chamadas: uma régua, dois lugares.
+     */
+    id: "telefonia_da_empresa",
+    nome: "Telefonia da empresa",
+    oQueFaz:
+      "Com o servidor preparado para telefonia, a empresa salva o tronco SIP da operadora e passa a ver as ligações em Chamadas.",
+    nivel: "organizacao",
+    padrao: "desligado",
+    quemDecide: "admin",
+    href: "/app/settings/voip-trunk",
+    capacidade: "telefonia",
+    ler: (f) => (f.telefonia === null ? "nao_lido" : f.telefonia ? "ligado" : "desligado"),
+  },
+  {
+    id: "apresentacao_do_catalogo",
+    nome: "Apresentação do catálogo pela IA",
+    oQueFaz:
+      "Cada produto pode ter uma apresentação em texto ou áudio, com fotos e preço, que o atendente de IA envia em sequência quando o cliente pede.",
+    nivel: "organizacao",
+    padrao: "desligado",
+    quemDecide: "admin",
+    href: "/app/settings/tenant",
+    capacidade: "apresentacao_do_catalogo",
+    ler: peloSettings((s) => capacidadesLigadas(s, []).includes("apresentacao_do_catalogo")),
+  },
+  {
+    id: "capacidade_do_produto",
+    nome: "Capacidade do produto",
+    oQueFaz:
+      "Um campo a mais no catálogo para 128GB, 1TB ou 500ml. O atendente de IA passa a achar o produto por ele, mesmo quando o nome não repete a capacidade.",
+    nivel: "organizacao",
+    padrao: "desligado",
+    quemDecide: "admin",
+    href: "/app/settings/tenant",
+    capacidade: "capacidade_do_produto",
+    ler: peloSettings((s) => capacidadesLigadas(s, []).includes("capacidade_do_produto")),
+  },
+  {
     id: "propostas_da_empresa",
     nome: "Proposta comercial da empresa",
     oQueFaz: "Com o módulo do servidor ligado, a empresa liga as propostas para si.",
@@ -666,10 +861,16 @@ export const RECURSOS_OPCIONAIS: readonly RecursoOpcional[] = [
 /**
  * Os módulos que a EMPRESA vê em Configurações › Recursos opcionais: todos os da
  * instalação, menos os que são decisão só de quem administra o servidor
- * (`MODULOS_SO_DA_INSTALACAO`).
+ * (`MODULOS_SO_DA_INSTALACAO`) e os que ninguém consegue ligar ainda
+ * (`MODULOS_AINDA_NAO_LIGAVEIS`): "desligado por quem administra o servidor"
+ * faria a empresa pedir um interruptor que o servidor não oferece.
  */
 export const MODULOS_DA_EMPRESA: readonly RecursoOpcional[] = RECURSOS_OPCIONAIS.filter(
-  (r) => r.nivel === "instalacao" && !!r.modulo && !MODULOS_SO_DA_INSTALACAO.includes(r.modulo),
+  (r) =>
+    r.nivel === "instalacao" &&
+    !!r.modulo &&
+    !MODULOS_SO_DA_INSTALACAO.includes(r.modulo) &&
+    !MODULOS_AINDA_NAO_LIGAVEIS.includes(r.modulo),
 );
 
 /**

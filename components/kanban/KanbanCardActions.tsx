@@ -5,6 +5,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
@@ -24,28 +25,44 @@ import {
 import { Button, buttonVariants } from "@/components/ui/button";
 import { DotsThree, PencilSimple, Users } from "@/lib/ui/icons";
 import { useWinLead, useEditLead } from "@/hooks/kanban/useUpdateLead";
+import { useRegraDoMotivoDeGanho } from "@/hooks/kanban/useRegraDoMotivoDeGanho";
 import { useBulkAction } from "@/hooks/kanban/useBulkAction";
 import { usePropostaEnviadaDoLead } from "@/hooks/kanban/usePropostaEnviadaDoLead";
 import { useAssignableMembers } from "@/hooks/inbox/useAssignableMembers";
 import { useAssignableAgents } from "@/hooks/kanban/useAssignableAgents";
 import { usePermission } from "@/hooks/auth/AuthProvider";
+import { BotaoRegistrarVenda } from "@/components/vendas/BotaoRegistrarVenda";
+import { MOEDA_PADRAO } from "@/lib/money";
 import { LoseLeadDialog } from "./LoseLeadDialog";
+import { WinLeadDialog } from "./WinLeadDialog";
 import { MoveToOtherPipelineDialog } from "./MoveToOtherPipelineDialog";
 import { EditLeadDialog } from "./EditLeadDialog";
 import type { Lead } from "@/lib/types/leads";
+import type { Stage } from "@/lib/kanban/types";
+import { rotuloDoMembro } from "@/lib/users/rotulo-do-atendente";
+import { etapasParaMover } from "@/lib/kanban/ordem-das-etapas";
 
 interface KanbanCardActionsProps {
   lead: Lead;
   pipelineId: string;
+  /** As etapas do funil para o "Mover para…" — o gesto do celular, onde arrastar disputa com a rolagem. */
+  etapas?: Stage[];
+  /** O mesmo caminho do arrasto (KanbanBoard), para cair nas mesmas janelas de campos e de motivo. */
+  onMoverPara?: (lead: Lead, stageId: string) => void;
 }
 
-export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) {
+export function KanbanCardActions({ lead, pipelineId, etapas, onMoverPara }: KanbanCardActionsProps) {
   const t = useT();
   const [loseOpen, setLoseOpen] = useState(false);
+  const [winOpen, setWinOpen] = useState(false);
   const [moveOpen, setMoveOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const winMutation = useWinLead(pipelineId);
+  // #5181: o funil manda no "pede o motivo?". Com lista cadastrada, a caixa
+  // oferece a lista; com `won_reason_required`, ela não deixa fechar vazia;
+  // sem um nem outro, o item fecha em um clique, como sempre fechou.
+  const regraDoGanho = useRegraDoMotivoDeGanho(pipelineId);
   const editMutation = useEditLead(pipelineId);
   // Excluir um card é a mesma ação da barra de seleção, com um id só: mesma
   // rota, mesmo gate de papel, mesmo evento e auditoria.
@@ -59,6 +76,19 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
   const { data: members } = useAssignableMembers(canAssign);
   // A rota já devolve só agente ativo e não arquivado — é o picker.
   const { data: agents } = useAssignableAgents(canAssign);
+  // Registrar venda: o piso do `POST /api/v1/vendas` (`requireRole("agent")`).
+  // Abaixo dele o "+" levava a um diálogo que só terminava em 403.
+  const podeRegistrarVenda = usePermission("vendas.registrar");
+  /**
+   * «Mover para…» — as MESMAS colunas do quadro, na MESMA ordem (#3874).
+   *
+   * Antes esta linha era `etapas.filter(e => e.id !== lead.stage_id)`: a ordem
+   * era a do array que chegasse. Com a régua em `lib/kanban/ordem-das-etapas`,
+   * reordenar em Configurações muda o quadro E este menu — e etapa desativada
+   * (arquivada) deixa de ser oferecida como destino, porque reativá-la por aqui
+   * seria desfazer o «desativar» do gestor sem ele ver.
+   */
+  const destinos = etapasParaMover(etapas ?? [], lead.stage_id);
 
   const reassignToUser = (ownerUserId: string | null) => {
     if (ownerUserId === lead.owner_user_id) return;
@@ -96,6 +126,13 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
       positivo de que clicar no CARD continua abrindo o dossiê.
     */
     <span className="contents" onClick={(e) => e.stopPropagation()}>
+      {podeRegistrarVenda && (
+        <BotaoRegistrarVenda
+          leadId={lead.id}
+          titulo={lead.title}
+          moeda={(lead.currency ?? MOEDA_PADRAO).toUpperCase()}
+        />
+      )}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
@@ -104,9 +141,12 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
             // Visível por padrão e escondido até o hover SÓ onde existe hover:
             // no toque não há hover, e `opacity-0` deixava o menu inalcançável.
             // Mesmo padrão de `components/inbox/MessageBubble.tsx`.
-            className="h-7 w-7 shrink-0 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+            // Abaixo de `lg` a área de toque cresce 8px para cada lado (28 → 44px)
+            // sem o card crescer: o respiro do card (10px em cima, 12px à
+            // direita) é maior que a expansão, então o `overflow-hidden` não a corta.
+            className="relative h-7 w-7 shrink-0 max-lg:before:absolute max-lg:before:-inset-2 max-lg:before:content-[''] opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
             onClick={(e) => e.stopPropagation()}
-            aria-label={t("Ações do lead")}
+            aria-label={t("Ações do negócio")}
           >
             <DotsThree size={16} weight="bold" />
           </Button>
@@ -144,7 +184,7 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
                     disabled={editMutation.isPending || m.user_id === lead.owner_user_id}
                     onSelect={() => reassignToUser(m.user_id)}
                   >
-                    {m.full_name ?? t("Sem nome")}
+                    {rotuloDoMembro(m, t)}
                   </DropdownMenuItem>
                 ))}
                 {(agents ?? []).length > 0 && <DropdownMenuSeparator />}
@@ -168,6 +208,13 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
           <DropdownMenuItem
             disabled={winMutation.isPending}
             onSelect={() => {
+              // #5181: com lista ou com `won_reason_required`, a pergunta vem
+              // ANTES do POST — é o que evita o 422 depois do clique. Sem um
+              // nem outro, o item continua fazendo exatamente o que fazia.
+              if (regraDoGanho.pergunta) {
+                setWinOpen(true);
+                return;
+              }
               winMutation.mutate({ leadId: lead.id });
             }}
           >
@@ -180,6 +227,22 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
           >
             {t("Marcar como perdido")}
           </DropdownMenuItem>
+          {canAssign && onMoverPara && destinos.length > 0 && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>{t("Mover para…")}</DropdownMenuLabel>
+              {destinos.map((e) => (
+                <DropdownMenuItem
+                  key={e.id}
+                  className="min-h-11 lg:min-h-0"
+                  onSelect={() => onMoverPara(lead, e.id)}
+                >
+                  {e.name}
+                </DropdownMenuItem>
+              ))}
+              <DropdownMenuSeparator />
+            </>
+          )}
           {/*
             `canAssign` já É `usePermission("pipeline.move_card")` — a MESMA
             permissão que `POST /api/v1/leads/[id]/clone` exige no servidor
@@ -223,7 +286,13 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent onClick={(e) => e.stopPropagation()}>
           <AlertDialogHeader>
-            <AlertDialogTitle>{`${t("Excluir")} "${lead.title}"?`}</AlertDialogTitle>
+            {/*
+              A pergunta inteira mora no dicionário: o "¿" de abertura do
+              espanhol não existe no português, então colar `t("Excluir")` num
+              `"?"` no componente deixava a tela em espanhol só com o
+              fechamento. Mesma forma da confirmação do lote (#5385).
+            */}
+            <AlertDialogTitle>{t('Excluir "{titulo}"?').replace("{titulo}", () => lead.title)}</AlertDialogTitle>
             <AlertDialogDescription>
               {t(
                 "O card sai do funil com o histórico de atividades. O contato e as conversas continuam. Esta ação não pode ser desfeita.",
@@ -263,24 +332,44 @@ export function KanbanCardActions({ lead, pipelineId }: KanbanCardActionsProps) 
         </AlertDialogContent>
       </AlertDialog>
 
-      <LoseLeadDialog
-        open={loseOpen}
-        onOpenChange={setLoseOpen}
-        leadId={lead.id}
-        pipelineId={pipelineId}
-      />
-      <MoveToOtherPipelineDialog
-        open={moveOpen}
-        onOpenChange={setMoveOpen}
-        leadId={lead.id}
-        pipelineId={pipelineId}
-      />
-      <EditLeadDialog
-        open={editOpen}
-        onOpenChange={setEditOpen}
-        lead={lead}
-        pipelineId={pipelineId}
-      />
+      {/* Cada diálogo só existe aberto (#4788): fechados, eram três diálogos
+          com hooks próprios em CADA card do quadro. */}
+      {loseOpen && (
+        <LoseLeadDialog
+          open={loseOpen}
+          onOpenChange={setLoseOpen}
+          leadId={lead.id}
+          leadLabel={lead.title}
+          pipelineId={pipelineId}
+        />
+      )}
+      {winOpen && (
+        <WinLeadDialog
+          open={winOpen}
+          onOpenChange={setWinOpen}
+          leadId={lead.id}
+          pipelineId={pipelineId}
+          leadLabel={lead.title}
+          motivos={regraDoGanho.motivos}
+          exigido={regraDoGanho.exigido}
+        />
+      )}
+      {moveOpen && (
+        <MoveToOtherPipelineDialog
+          open={moveOpen}
+          onOpenChange={setMoveOpen}
+          leadId={lead.id}
+          pipelineId={pipelineId}
+        />
+      )}
+      {editOpen && (
+        <EditLeadDialog
+          open={editOpen}
+          onOpenChange={setEditOpen}
+          lead={lead}
+          pipelineId={pipelineId}
+        />
+      )}
     </span>
   );
 }

@@ -19,6 +19,7 @@ import { audit } from "@/lib/audit";
 import { requireRole } from "@/lib/auth/require-role";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { carregaEtapasCitadas } from "@/lib/followup/etapas-citadas";
+import { camposDoFunil } from "@/lib/leads/campos-do-funil";
 import { carregaModelosCitados } from "@/lib/followup/modelos-citados";
 import { triggerConfigSchema, type FollowupFlowSurface } from "@/lib/followup/api-schemas";
 import { moduloLigado } from "@/lib/instalacao/modulos";
@@ -211,9 +212,12 @@ export async function POST(_req: NextRequest, ctx: RouteCtx): Promise<Response> 
       ),
     };
   }
-  // O plano B da mensagem por IA só existe para canal com janela de 24 h. Uma
-  // organização só com canal sem janela não tem modelo aprovado para escolher,
-  // e exigir o plano B dela travaria o publish (revisão do #1729).
+  // O plano B da mensagem por IA só existe para canal que EXIGE modelo aprovado
+  // fora da janela: precisa da regra da janela E de um catálogo aprovado para
+  // oferecer. Uma organização sem esse canal não tem modelo aprovado para
+  // escolher, e exigir o plano B dela travaria o publish (revisão do #1729). A
+  // régua inteira mora em `algumCanalExigeModeloForaDaJanela` — inclusive o
+  // #3109, em que o canal social fecha a janela mas não tem catálogo nenhum.
   const { data: conexoes, error: conexoesErr } = await admin
     .from("channel_sessions")
     .select("provider")
@@ -227,12 +231,31 @@ export async function POST(_req: NextRequest, ctx: RouteCtx): Promise<Response> 
   // depende dele, e um `trigger_config` que não parseia não pode travar a
   // publicação de um grafo válido — vira ausência, que é "nada a avisar".
   const gatilho = triggerConfigSchema.safeParse(pointer.trigger_config);
+  // #5346 — as chaves de campo de data dos funis da conta, para a espera por
+  // data publicar só apontando para campo que existe. Consulta própria filtrada
+  // pela organização (o embed não conferiria a org no ramo service-role, mesma
+  // razão de `carregaEtapasCitadas`). Erro de leitura vira ausência: a régua que
+  // precisa do banco não confere o que não leu, mas `key` vazia continua
+  // reprovada sem ela.
+  const { data: funisParaData } = await admin
+    .from("crm_pipelines")
+    .select("settings")
+    .eq("organization_id", activeOrg.orgId);
+  const camposDeData = funisParaData
+    ? new Set(
+        funisParaData
+          .flatMap((f) => camposDoFunil((f.settings ?? null) as Record<string, unknown> | null))
+          .filter((c) => c.type === "date" && c.escopo !== "contato")
+          .map((c) => c.key),
+      )
+    : undefined;
   const validation = validateFlowForPublish(graph, {
     etapas: citadas.etapas,
     surface,
     roteiro,
     exigeModeloForaDaJanela,
     modelos: modelos.modelos,
+    ...(camposDeData ? { camposDeData } : {}),
     ...(gatilho.success ? { trigger: gatilho.data } : {}),
   });
   if (!validation.ok) {

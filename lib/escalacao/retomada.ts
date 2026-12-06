@@ -59,8 +59,39 @@ import { emitLeadActivity } from "@/lib/leads/activity-emitter";
 import { resolveActiveLeadForContact, type LeadCandidate } from "@/lib/leads/active-lead";
 import { logger } from "@/lib/logger";
 import { autorizarContatoParaIA } from "@/lib/ai/elegibilidade/autorizacao";
+import { limparSetorDaIaNaDevolucao } from "@/lib/atendimento/setor-da-conversa";
+import {
+  CHAVE_DA_RETOMADA_DA_IA,
+  marcaDeRetomada,
+  type QuemDevolveu,
+} from "@/lib/routing/retomada-da-ia";
+import { createAdminClient } from "@/lib/supabase/admin";
 
 import { lerContinuidadeHumana, type ContinuidadeHumana } from "./continuidade";
+
+/**
+ * Os campos que TODA devolução ao automático grava na conversa, num lugar só.
+ *
+ * #5568: a tela já escrevia `metadata.ia_retomada`; o caminho por token e o MCP
+ * só limpavam `bot_silenced_until`, e a amostra do #4714 voltava a enxergar as
+ * mensagens que causaram o silêncio. A função devolve os dois campos JUNTOS para
+ * que cada caminho os ponha na sua própria update, sem copiar o merge do jsonb.
+ */
+export function camposDaRetomadaDaConversa(
+  metadata: unknown,
+  por: QuemDevolveu,
+  agora: Date,
+): { bot_silenced_until: null; metadata: Record<string, unknown> } {
+  return {
+    bot_silenced_until: null,
+    metadata: {
+      ...(metadata && typeof metadata === "object"
+        ? (metadata as Record<string, unknown>)
+        : {}),
+      [CHAVE_DA_RETOMADA_DA_IA]: marcaDeRetomada(por, agora),
+    },
+  };
+}
 
 export interface RetomadaDeps {
   /** Admin client (service role) OU client do request — os dois filtram org aqui. */
@@ -121,23 +152,49 @@ interface ConversaRow {
   assigned_to_user_id: string | null;
   assignee_kind: string | null;
   bot_silenced_until: string | null;
+  metadata?: unknown;
 }
 
 export async function devolverAtendimentoAoAgente(
   deps: RetomadaDeps,
-  input: { conversationId: string; origem?: OrigemDaRetomada },
+  input: {
+    conversationId: string;
+    origem?: OrigemDaRetomada;
+    /** Dono autorizado pela rota; ausente nos chamadores automáticos. null é uma precondição. */
+    expectedAssignee?: string | null;
+    /**
+     * Uma PESSOA devolveu (botão, encerrar com devolução, tool chamada por gente,
+     * `#on` do celular): o atendimento acabou, e o setor que a IA ou uma automação
+     * escolheu para ele é limpo (`limparSetorDaIaNaDevolucao`). Ausente nos
+     * caminhos automáticos — o cron e a reação à derivação técnica devolvem porque
+     * ninguém atendeu, e ali a necessidade classificada continua valendo.
+     */
+    limparClassificacaoDaIa?: boolean;
+    /**
+     * Cron de prazo vencido: o corte (ISO) depois do qual um sinal humano —
+     * passagem, "assumir" ou mensagem que saiu — desfaz a devolução. Conferido
+     * na MESMA escrita que solta o dono ou devolve o comando, porque o cron
+     * decidiu sobre uma leitura antiga e a pessoa pode ter respondido no meio.
+     */
+    semSinalHumanoDesde?: string;
+  },
 ): Promise<RetomadaResultado> {
   const { supabase, organizationId } = deps;
 
   const { data: convData, error: convErr } = await supabase
     .from("conversations")
-    .select("id, contact_id, status, assigned_to_user_id, assignee_kind, bot_silenced_until")
+    .select("id, contact_id, status, assigned_to_user_id, assignee_kind, bot_silenced_until, metadata")
     .eq("id", input.conversationId)
     .eq("organization_id", organizationId)
     .maybeSingle();
   if (convErr) return { ok: false, erro: "conversation_not_found", detalhe: convErr.message };
   if (!convData) return { ok: false, erro: "conversation_not_found" };
   const conv = convData as unknown as ConversaRow;
+  // A autorização da rota não se transfere para quem assumiu depois dela.
+  // Recusa antes da primeira escrita no contato, inclusive quando estava vaga.
+  if (input.expectedAssignee !== undefined && conv.assigned_to_user_id !== input.expectedAssignee) {
+    return { ok: false, erro: "assignment_conflict" };
+  }
 
   // (0) A TRAVA PERMANENTE (issue 2379) — ANTES de ler continuidade e, sobretudo,
   // antes de escrever qualquer coisa. `contacts.ai_opt_out` diz que este contato
@@ -198,22 +255,39 @@ export async function devolverAtendimentoAoAgente(
     input.conversationId,
   );
 
-  // (1) Solta o dono humano pela regra que já existe (UPDATE + evento de
-  // atribuição na MESMA transação). `p_enforce_expected: false` porque soltar é
-  // idempotente por natureza: se outro release ganhou a corrida, o estado final
-  // é o mesmo que queríamos.
-  if (conv.assigned_to_user_id !== null) {
-    const { error: releaseErr } = await supabase.rpc("fn_conversation_assign", {
+  // (1) Solta somente o dono que a rota autorizou. A RPC compara sob lock
+  // da linha; perder a comparação retorna SETOF vazio, sem erro SQL. A ausência
+  // desse recibo também recusa antes dos efeitos de retomada. Cron/tool sem
+  // precondição explícita conservam o contrato de liberação anterior.
+  const corte = input.semSinalHumanoDesde;
+  if (conv.assigned_to_user_id !== null && corte !== undefined) {
+    // Dono E relógio conferidos sob o lock da linha, e o release na mesma
+    // transação (migration 9472). `false` = a conversa mudou depois da varredura.
+    const { data: soltou, error: releaseErr } = await supabase.rpc("fn_conversation_release_if_idle", {
+      p_organization_id: organizationId,
+      p_conversation_id: input.conversationId,
+      p_expected_assignee: conv.assigned_to_user_id,
+      p_sem_sinal_humano_desde: corte,
+    });
+    if (releaseErr || soltou !== true) {
+      await restaurarTrava(deps, conv.contact_id, travaEstavaLigada);
+      return { ok: false, erro: "assignment_conflict", ...(releaseErr ? { detalhe: releaseErr.message } : {}) };
+    }
+  } else if (conv.assigned_to_user_id !== null) {
+    const exigeDono = input.expectedAssignee !== undefined;
+    const { data: liberadas, error: releaseErr } = await supabase.rpc("fn_conversation_assign", {
       p_organization_id: organizationId,
       p_conversation_id: input.conversationId,
       p_to_user_id: null,
       p_reason: "release",
-      p_expected_assignee: null,
-      p_enforce_expected: false,
+      p_expected_assignee: exigeDono ? input.expectedAssignee : null,
+      p_enforce_expected: exigeDono,
     });
-    if (releaseErr) {
+    const recibo = Array.isArray(liberadas) && liberadas.length === 1 &&
+      (liberadas[0] as { id?: unknown } | null)?.id === input.conversationId;
+    if (releaseErr || (exigeDono && !recibo)) {
       await restaurarTrava(deps, conv.contact_id, travaEstavaLigada);
-      return { ok: false, erro: "assignment_conflict", detalhe: releaseErr.message };
+      return { ok: false, erro: "assignment_conflict", ...(releaseErr ? { detalhe: releaseErr.message } : {}) };
     }
   }
 
@@ -221,13 +295,25 @@ export async function devolverAtendimentoAoAgente(
   // null` (CHECK conversations_assignee_kind_coherence) — o filtro `.is(...)` é o
   // guarda otimista: se alguém assumiu entre o release e aqui, 0 linhas e a gente
   // reporta o conflito em vez de estourar a constraint.
+  // Sem dono não houve release: esta é a única escrita, e o relógio vai nela.
+  const conferirRelogio = corte !== undefined && conv.assigned_to_user_id === null;
   const proximoStatus = STATUS_REATIVAVEIS.has(conv.status ?? "")
     ? "ai_handling"
     : (conv.status ?? "open");
-  const { data: atualizada, error: updErr } = await supabase
+  // A marca que segura a distribuição automática enquanto a IA atende e a
+  // conversa não passa para humano de novo (`lib/routing/retomada-da-ia.ts`).
+  // Na MESMA escrita da devolução: gravada depois, um "oi" do cliente no meio
+  // já pediria — e ganharia — a distribuição. `camposDaRetomadaDaConversa` é a
+  // regra única que o token e o MCP também usam (#5568).
+  const camposDaRetomada = camposDaRetomadaDaConversa(
+    conv.metadata,
+    input.limparClassificacaoDaIa ? "pessoa" : "automatica",
+    new Date(),
+  );
+  let devolucao = supabase
     .from("conversations")
     .update({
-      bot_silenced_until: null,
+      ...camposDaRetomada,
       last_handoff_at: null,
       last_handoff_reason: null,
       assignee_kind: "ai",
@@ -236,9 +322,13 @@ export async function devolverAtendimentoAoAgente(
     })
     .eq("id", input.conversationId)
     .eq("organization_id", organizationId)
-    .is("assigned_to_user_id", null)
-    .select("id")
-    .maybeSingle();
+    .is("assigned_to_user_id", null);
+  if (conferirRelogio) {
+    for (const coluna of ["last_handoff_at", "assigned_at", "last_outbound_at"]) {
+      devolucao = devolucao.or(`${coluna}.is.null,${coluna}.lte.${corte}`);
+    }
+  }
+  const { data: atualizada, error: updErr } = await devolucao.select("id").maybeSingle();
   if (updErr || !atualizada) {
     await restaurarTrava(deps, conv.contact_id, travaEstavaLigada);
     return updErr
@@ -281,6 +371,40 @@ export async function devolverAtendimentoAoAgente(
       conversation_id: input.conversationId,
       error: passagemErr.message,
     });
+  }
+
+  // (3d) A CLASSIFICAÇÃO DO ATENDIMENTO QUE ACABOU (só quando uma PESSOA devolve).
+  // O setor que a IA/automação escolheu era da necessidade daquele atendimento; a
+  // próxima passagem precisa ser classificada pelo assunto novo. Setor escolhido
+  // por pessoa fica. A leitura do módulo vai pelo cliente de serviço
+  // (`platform_config` só é legível por ele); a escrita na conversa, pelo cliente
+  // de quem devolveu. Falha aqui NÃO derruba a devolução: o comando já voltou.
+  if (input.limparClassificacaoDaIa) {
+    try {
+      const limpeza = await limparSetorDaIaNaDevolucao({
+        db: supabase,
+        admin: createAdminClient(),
+        organizationId,
+        conversationId: input.conversationId,
+        ator: {
+          tipo: deps.actor.type === "user" ? "user" : "automacao",
+          userId: deps.actor.type === "user" ? deps.actor.id : null,
+          apiTokenId: deps.apiTokenId ?? null,
+        },
+        requestId: deps.requestId,
+      });
+      if (!limpeza.limpou && limpeza.motivo === "falha") {
+        logger.warn("[escalacao.retomada] setor da IA não foi limpo", {
+          conversation_id: input.conversationId,
+          detalhe: limpeza.mensagem,
+        });
+      }
+    } catch (erro) {
+      logger.warn("[escalacao.retomada] limpeza do setor da IA lançou", {
+        conversation_id: input.conversationId,
+        erro: erro instanceof Error ? erro.message : String(erro),
+      });
+    }
   }
 
   // (4) Sinal durável de fim do episódio. AWAITED, não fire-and-forget, pela

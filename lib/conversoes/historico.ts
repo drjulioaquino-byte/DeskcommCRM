@@ -31,7 +31,7 @@ export const MOTIVOS_AGUARDANDO = [
 export interface FiltrosDoHistorico {
   periodo: Periodo;
   situacao: Situacao;
-  /** `Purchase`, `QualifiedLead`, `Etapa:<uuid>`, `MetaEtapa:<uuid>` ou vazio para todos. */
+  /** `Purchase`, `QualifiedLead`, `LeadSubmitted`, `Etapa:<uuid>`, `MetaEtapa:<uuid>` ou vazio. */
   evento: string;
   plataforma: "" | "google_ads" | "meta_ads";
   busca: string;
@@ -52,6 +52,7 @@ export interface LinhaDoHistorico {
   eventoId: string | null;
   protocolo: string | null;
   acaoGoogle: string | null;
+  googleCustomerId?: string | null;
   valorCentavos: number | null;
   moeda: string | null;
   ocorridoEm: string | null;
@@ -61,6 +62,7 @@ export interface LinhaDoHistorico {
 export function situacaoDaLinha(status: string, motivo: string | null): Situacao {
   if (status === "sent") return "entregue";
   if (status === "error") return "falha";
+  if (status === "processing") return "aguardando";
   if (motivo && (MOTIVOS_AGUARDANDO as readonly string[]).includes(motivo)) return "aguardando";
   return "nao_enviado";
 }
@@ -93,7 +95,9 @@ export function lerFiltros(bruto: Record<string, string | undefined>): FiltrosDo
   return {
     periodo: um(PERIODOS, bruto.periodo, "30d"),
     situacao: um(SITUACOES, bruto.situacao, "todas"),
-    evento: /^(Purchase|QualifiedLead|(Meta)?Etapa:[0-9a-f-]{36})$/.test(evento) ? evento : "",
+    evento: /^(Purchase|QualifiedLead|LeadSubmitted|(Meta)?Etapa:[0-9a-f-]{36})$/.test(evento)
+      ? evento
+      : "",
     plataforma: um(["", "google_ads", "meta_ads"] as const, bruto.plataforma, ""),
     // Só letras, números, espaço e pontuação comum: vai para um ilike.
     busca: (bruto.busca ?? "")
@@ -113,7 +117,7 @@ export async function lerHistorico(
   let q = admin
     .from("ad_conversion_dispatches")
     .select(
-      "id, lead_id, platform, event_name, status, reason, detail, event_id, remote_request_id, google_action_id, value_cents, currency, event_occurred_at, attempted_at, crm_leads!inner(title)",
+      "id, lead_id, platform, event_name, status, reason, detail, event_id, remote_request_id, google_action_id, google_customer_id, value_cents, currency, event_occurred_at, attempted_at, crm_leads!inner(title)",
       { count: "exact" },
     )
     .eq("organization_id", organizationId);
@@ -133,7 +137,9 @@ export async function lerHistorico(
       q = q.eq("status", "error");
       break;
     case "aguardando":
-      q = q.eq("status", "skipped").in("reason", [...MOTIVOS_AGUARDANDO]);
+      q = q.or(
+        `status.eq.processing,and(status.eq.skipped,reason.in.(${MOTIVOS_AGUARDANDO.join(",")}))`,
+      );
       break;
     case "nao_enviado":
       q = q.eq("status", "skipped").not("reason", "in", `(${MOTIVOS_AGUARDANDO.join(",")})`);
@@ -158,6 +164,7 @@ export async function lerHistorico(
       event_id: string | null;
       remote_request_id: string | null;
       google_action_id: string | null;
+      google_customer_id?: string | null;
       value_cents: number | null;
       currency: string | null;
       event_occurred_at: string | null;
@@ -177,6 +184,7 @@ export async function lerHistorico(
       eventoId: l.event_id,
       protocolo: l.remote_request_id,
       acaoGoogle: l.google_action_id,
+      googleCustomerId: l.google_customer_id ?? null,
       valorCentavos: l.value_cents,
       moeda: l.currency,
       ocorridoEm: l.event_occurred_at,
@@ -192,6 +200,7 @@ export function rotuloDoEvento(
   regras: Pick<RegraDeConversaoGoogle, "eventName" | "label">[],
 ): string {
   if (evento === "Purchase") return "Compra";
+  if (evento === "LeadSubmitted") return "Nascimento por anúncio";
   const regra = regras.find((r) => r.eventName === evento);
   if (regra) return regra.label;
   return evento === "QualifiedLead" ? "Lead qualificado" : "Etapa do funil";
@@ -338,7 +347,7 @@ export async function lerDiagnosticoGoogle(
         : "Todos os envios já têm resposta.",
   });
 
-  const ligadas = (regras ?? []).filter((r) => r.enabled).length;
+  const ligadas = new Set((regras ?? []).filter((r) => r.enabled).map((r) => r.stageId)).size;
   const cobertas = ligadas + (entrada.temAcaoDeVenda ? 1 : 0);
   const totalDeMomentos = entrada.etapasAbertas + 1;
   itens.push({

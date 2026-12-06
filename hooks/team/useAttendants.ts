@@ -15,6 +15,8 @@ export interface AttendantAvailability {
   is_available: boolean;
   /** null = atendente ainda sem linha de availability (nunca configurado). */
   capacity: number | null;
+  /** true = sem limite de conversas abertas (A29): `capacity` não vale para esta pessoa. */
+  capacity_unlimited?: boolean;
   schedule: AvailabilitySchedule;
   updated_at: string | null;
   /** Conversas abertas atribuídas (G5-04): a mesma carga que o router usa. */
@@ -33,15 +35,29 @@ export interface AttendantAvailability {
    * `is_available` + jornada (`estaDePlantao`), e nada aqui desliga a chave.
    */
   present: boolean;
+  /**
+   * FILAS do atendente (migrations 0801 e 9062). Vazio = sem fila.
+   *
+   * Era `sector_id: string | null`. Com N setores por pessoa, a leitura passa a
+   * ser o conjunto — e quem só quer saber "tem fila?" olha o tamanho.
+   */
+  sector_ids: string[];
 }
 
-const ATTENDANTS_KEY = ["team", "attendants"] as const;
+export const ATTENDANTS_KEY = ["team", "attendants"] as const;
 const ROUTING_KEY = ["settings", "routing"] as const;
 
-/** Disponibilidade + carga da equipe (org-wide, agent+). */
-export function useAttendants() {
+/**
+ * Disponibilidade + carga da equipe (org-wide, agent+).
+ *
+ * `ligado` é o mesmo contrato de `useSectors(ligado)`: quem entra numa tela que
+ * depende do módulo opcional de setores (doc 213) não pergunta pelo roster
+ * quando o módulo está desligado. Omitir = pergunta, como sempre fez.
+ */
+export function useAttendants(ligado = true) {
   return useQuery({
     queryKey: ATTENDANTS_KEY,
+    enabled: ligado,
     queryFn: async () =>
       apiClient.get<{ data: AttendantAvailability[] }>("/api/v1/attendants/availability"),
     staleTime: 15_000,
@@ -51,6 +67,7 @@ export function useAttendants() {
 export interface AvailabilityUpdate {
   is_available?: boolean;
   capacity?: number;
+  capacity_unlimited?: boolean;
   schedule?: AvailabilitySchedule;
 }
 

@@ -99,9 +99,9 @@ describe("GET /api/v1/anuncios/meta/[org]", () => {
     await chamar("?utm_campaign=black-friday&nome=Fulano&telefone=5511999999999");
 
     expect(estado.inserts[0]?.utm).toEqual({ utm_campaign: "black-friday" });
-    // A query crua fica guardada inteira de propósito (é a prova de onde o
-    // clique veio), mas o que vira ATRIBUIÇÃO é só a UTM normalizada.
-    expect(estado.inserts[0]?.query_raw).toMatchObject({ nome: "Fulano" });
+    // Nome e telefone que a landing repassa na query não chegam à tabela:
+    // `query_raw` guarda só as UTMs normalizadas, como `rastreio/links.ts`.
+    expect(estado.inserts[0]?.query_raw).toEqual({ utm_campaign: "black-friday" });
   });
 
   it("hit sem UTM nenhuma: vai para o WhatsApp sem ref, e não grava linha", async () => {
@@ -193,16 +193,29 @@ describe("casarClickRef (Meta)", () => {
 
   it("consome o ref e devolve as UTMs guardadas no clique", async () => {
     const filtros: Record<string, unknown> = {};
-    const admin = adminQueDevolve({ utm: { utm_campaign: "black-friday" } }, filtros);
+    const admin = adminQueDevolve(
+      { utm: { utm_campaign: "black-friday" }, created_at: "2026-11-20T12:00:00.000Z" },
+      filtros,
+    );
 
     const casado = await casarClickRef(admin as never, ORG, "K7M2P9", CONTATO);
 
-    expect(casado).toEqual({ utm: { utm_campaign: "black-friday" } });
+    // `criadoEm` é a hora do CLIQUE: é ela que entra no `fbc` (#5190).
+    expect(casado).toEqual({
+      utm: { utm_campaign: "black-friday" },
+      criadoEm: "2026-11-20T12:00:00.000Z",
+    });
     // Organização no filtro é a lição da #236; `matched_at is null` é a trava
     // de consumo único.
     expect(filtros.organization_id).toBe(ORG);
     expect(filtros.token).toBe("K7M2P9");
     expect(filtros.matched_at).toBeNull();
+  });
+
+  it("clique sem `created_at` na resposta casa do mesmo jeito, sem hora do clique", async () => {
+    const admin = adminQueDevolve({ utm: { utm_campaign: "black-friday" } });
+    const casado = await casarClickRef(admin as never, ORG, "K7M2P9", CONTATO);
+    expect(casado).toEqual({ utm: { utm_campaign: "black-friday" }, criadoEm: null });
   });
 
   it("ref já consumido não casa (o UPDATE não acha linha)", async () => {
@@ -213,5 +226,15 @@ describe("casarClickRef (Meta)", () => {
   it("linha sem UTM não vira atribuição", async () => {
     const casado = await casarClickRef(adminQueDevolve({ utm: {} }) as never, ORG, "K7M2P9", CONTATO);
     expect(casado).toBeNull();
+  });
+});
+
+describe("a rota de captura é alcançável por quem clicou", () => {
+  it("o proxy não exige sessão de quem chega do botão da landing", async () => {
+    const { isPublicPath } = await import("@/lib/auth/public-paths");
+    expect(isPublicPath("/api/v1/anuncios/meta/loja")).toBe(true);
+    // Âncora num segmento só: nenhum sub-path nasce público de carona.
+    expect(isPublicPath("/api/v1/anuncios/meta/loja/admin")).toBe(false);
+    expect(isPublicPath("/api/v1/anuncios/meta")).toBe(false);
   });
 });
