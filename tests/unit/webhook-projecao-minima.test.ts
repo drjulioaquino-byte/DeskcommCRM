@@ -18,6 +18,16 @@ vi.mock("@/lib/impersonate/support", () => ({ requireSupportWrite: deps.support 
 vi.mock("@/lib/supabase/server", () => ({ createClient: deps.client }));
 vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: deps.client }));
 vi.mock("@/lib/audit", () => ({ audit: deps.audit }));
+// v1.133.0: o GET passou a usar a autenticação dupla (sessão ou token). Aqui
+// ela segue o mesmo `requireRole` simulado, para a sessão continuar sendo a régua.
+vi.mock("@/lib/api/auth-dual", () => ({
+  resolveAuthDual: async () => {
+    const authz = await deps.role();
+    if (!authz.ok) return authz;
+    return { ok: true, user: authz.user, supabase: await deps.client(), organizationId: authz.org.orgId };
+  },
+  tetoDeEscritaDoToken: async () => null,
+}));
 vi.mock("@/lib/automation/outbound-ip", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   assertDestinoResolvidoSeguro: deps.resolveDestination,
@@ -361,14 +371,14 @@ describe("P-05/P-07: portas reais de criação e PATCH parcial", () => {
     expect(stored).toBeUndefined();
   });
   it("outra organização não lê nem altera a regra; GET conserva o perfil da sessão", async () => {
-    expect((await (await GET()).json()).data[0].actions[0].config.projection).toEqual(projection);
+    expect((await (await GET({} as NextRequest)).json()).data[0].actions[0].config.projection).toEqual(projection);
     filters.length = 0;
     deps.role.mockResolvedValue({
       ok: true,
       user: { id: CONTACT, idioma: "pt-BR" },
       org: { orgId: "other-org", role: "manager" },
     });
-    expect((await (await GET()).json()).data).toEqual([]);
+    expect((await (await GET({} as NextRequest)).json()).data).toEqual([]);
     expect((await patch({ name: "Tentativa cruzada fictícia" })).status).toBe(404);
     expect(stored).toBeUndefined();
   });
