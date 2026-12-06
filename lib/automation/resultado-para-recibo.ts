@@ -58,6 +58,7 @@ const CODIGOS_DAS_ACOES = new Set([
   "membro_fora_da_equipe",
   "membro_indeterminado",
   "membro_sem_email",
+  "minimal_tag_not_added",
   "missing_config",
   "missing_input",
   "missing_url",

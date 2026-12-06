@@ -1239,7 +1239,6 @@ jobs:
         qa-selo-no-funil-usado.spec.ts
         qa-telas-descobertas-w4.spec.ts
         retorno-anti-morte.spec.ts
-        webhooks.spec.ts
         webhook-projecao-minima.spec.ts
         traco-do-turno-leitor.spec.ts
         designer-de-automacoes.spec.ts

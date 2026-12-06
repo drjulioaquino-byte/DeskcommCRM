@@ -1,6 +1,6 @@
 ---
 name: fluxo-implementador-revisora
-description: 'Regras locais de ordens e merge'
+description: 'Ordens'
 ---
 
 # Fluxo implementadora ↔ revisora Claude — adaptação local do DeskcommCRM
