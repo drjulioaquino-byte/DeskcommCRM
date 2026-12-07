@@ -38,15 +38,32 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { sendMessageHandler } from "@/app/api/v1/messages/_handler";
 import { getRequestPool } from "@/lib/agent-engine/db/request-pool";
-import { decidePacing, dayStartInTz } from "@/lib/agent-engine/pacing/engine";
+import { decidePacing } from "@/lib/agent-engine/pacing/engine";
 import { loadChannelKnobs, loadPacingState, recordSend } from "@/lib/agent-engine/pacing/store";
 import { beginServiceAtOrigin } from "@/lib/atendimento/origem";
+import { canalTemRiscoDeBanimento } from "@/lib/channels/capabilities";
+import {
+  codigoDaPlataforma,
+  ehLimiteDeVelocidade,
+  falhaDoEnvioInteiro,
+  fraseDaFalha,
+} from "@/lib/channels/erro-da-plataforma";
 import { logger } from "@/lib/logger";
 import { OrgNaoOperanteError, STATUS_OPERANTE, ehOperante, statusDaOrgEmbutida } from "@/lib/organizacao/operante";
 
+import { baloesDaCampanha, enviarEmBaloes, pausaEntreBaloes } from "./baloes";
 import { motivoParaExcluir, recusouMarketing, statusDaSaida } from "./elegibilidade";
+import { estadoDeEnvio } from "./estado-de-envio";
 import { hashDoEndereco } from "./exclusoes";
+import {
+  conteudoDeEnvioDaCampanha,
+  lerMidiaDaCampanha,
+  prepararMidiaDaCampanha,
+} from "./midia";
+import type { ConteudoDoEnvio } from "./modelo";
 import { renderizar } from "./renderizador";
+import { RAJADA, rodarEmRajada } from "./rajada";
+import { rodarCampanhaEmTransmissao } from "./transmissao";
 import { escolherNumero, poolDaCampanha, type NumeroDisponivel } from "./rodizio";
 import { podeMandarAgora, proximaTentativa, type RitmoDaCampanha } from "./ritmo";
 import { nomeDoContato } from "@/lib/contacts/rotulo-do-contato";
@@ -73,7 +90,61 @@ const VAZIA: ResultadoDaRodada = {
 };
 
 /** Teto de números atendidos por rodada — a rodada é de um minuto, não de um dia. */
-const NUMEROS_POR_RODADA = 10;
+export const NUMEROS_POR_RODADA = 10;
+
+/**
+ * Campanhas por PÁGINA da varredura — o mesmo 3× o teto de números que a janela
+ * única lia de uma vez. O que muda (#4495) é que a página deixou de ser a
+ * varredura inteira: quem não ocupa número não pode consumir a vez de quem vem
+ * depois.
+ */
+export const CAMPANHAS_POR_PAGINA = NUMEROS_POR_RODADA * 3;
+
+/**
+ * Orçamento de varredura: páginas lidas por rodada, no máximo, quando as
+ * anteriores não preenchem o teto de números. Cada campanha lida custa as
+ * leituras dela (ritmo, fila) — sem este teto, uma instalação com centenas de
+ * campanhas paradas no próprio ritmo transformaria o tique de um minuto numa
+ * varredura sem fim, e o custo cairia justamente em quem tem fila grande.
+ *
+ * 10 × 30 = 300 campanhas por tique. Saúde normal nem chega à segunda página
+ * (a primeira preenche os 10 números e a rodada sai); quem chega ao teto ganha
+ * `varredura:orcamento` no detalhe, para o operador saber que a fila foi lida
+ * até o limite — e não que acabou.
+ */
+export const PAGINAS_POR_RODADA = 10;
+
+/**
+ * O CURSOR ENTRE TIQUES (#4495, a segunda metade).
+ *
+ * O orçamento de páginas é o custo máximo de UM tique; sem memória, ele também
+ * é o fim da fila para quem está depois dele: a varredura recomeçava sempre na
+ * campanha mais antiga, então a 301ª (com 300 paradas no próprio ritmo) não era
+ * lida em tique nenhum — o mesmo defeito da janela de 30, só 10× mais longe.
+ *
+ * Quem para no orçamento grava aqui o cursor `(started_at, id)` da última linha
+ * lida, e o tique seguinte continua dali. Quem para por qualquer outro motivo —
+ * fim da lista (página vazia), teto de números preenchido — APAGA o cursor, e o
+ * tique seguinte volta a começar pela mais antiga: a antiguidade manda sempre
+ * que há número para atender, e a rotação só existe enquanto a janela inteira
+ * está parada no ritmo dela. A volta completa em `ceil(campanhas / 300)` tiques.
+ *
+ * A tabela é a `watchdog_cursors` — cursor durável de plataforma, par
+ * (`timestamptz`, `uuid`), RLS sem policy (só service role), que este repo já
+ * tem e nenhum TS consumia. Duas colunas de cursor não pagam uma tabela nova; a
+ * chave `consumer` é que separa quem escreve. Falha de leitura ou de escrita é
+ * ABERTA: a varredura recomeça pela mais antiga (o comportamento anterior) em
+ * vez de a rodada inteira cair.
+ */
+const CONSUMIDOR_DO_CURSOR = "campanha:rodada";
+/** `epoch` + uuid zero = "começa do início": é o default da tabela e o que se grava ao fechar a volta. */
+const CURSOR_DO_COMECO = "1970-01-01T00:00:00.000Z";
+const ID_DO_COMECO = "00000000-0000-0000-0000-000000000000";
+
+interface CursorDaVarredura {
+  startedAt: string;
+  id: string;
+}
 
 /** Teto de agendadas promovidas por rodada: a sobra vira `running` no minuto seguinte. */
 const PROMOVIDAS_POR_RODADA = 100;
@@ -91,11 +162,31 @@ interface CampanhaRow {
   janela_fim_hora: number | null;
   teto_diario: number | null;
   teto_horario: number | null;
+  /** Migration 0710: `template` = modelo aprovado pelo número oficial. */
+  message_mode: string;
+  provider_template_name: string | null;
+  provider_template_language: string | null;
+  /** Migration 0711: `rapida` = rajada na rodada (só com modelo); `gradual` = uma por rodada. */
+  velocidade: string;
+  /** Migration 0712: com `velocidade = transmissao`, as origens das variáveis e o id no provedor. */
+  provider_template_variables: unknown;
+  provider_broadcast_id: string | null;
+  /** Migration 0765: texto sai em balões, um por parágrafo. Modelo nunca se divide. */
+  split_messages: boolean;
+  /** #5310: a mídia da campanha por QR — referência no Storage, nunca o arquivo. */
+  midia_storage_path: string | null;
+  midia_media_mime: string | null;
+  midia_media_size_bytes: number | null;
+  started_at: string | null;
+  paused_at: string | null;
 }
 
 const COLUNAS_DA_CAMPANHA =
   "id, organization_id, channel_session_id, name, message_body, content_version, " +
-  "intervalo_segundos, janela_inicio_hora, janela_fim_hora, teto_diario, teto_horario";
+  "intervalo_segundos, janela_inicio_hora, janela_fim_hora, teto_diario, teto_horario, " +
+  "message_mode, provider_template_name, provider_template_language, velocidade, started_at, paused_at, " +
+  "provider_template_variables, provider_broadcast_id, split_messages, " +
+  "midia_storage_path, midia_media_mime, midia_media_size_bytes";
 
 /**
  * O status da organização embutido com `!inner` no `select`, e filtrado na
@@ -106,6 +197,49 @@ const COLUNAS_DA_CAMPANHA =
  * teto e corta em `max_rows` sem aviso (issue #2015).
  */
 const COLUNAS_DA_CAMPANHA_COM_EMBED = `${COLUNAS_DA_CAMPANHA}, organizations:organization_id!inner(status)`;
+
+/** De onde a varredura deste tique começa. `null` = da campanha mais antiga. */
+async function lerCursorDaVarredura(admin: SupabaseClient): Promise<CursorDaVarredura | null> {
+  const { data, error } = await admin
+    .from("watchdog_cursors")
+    .select("last_created_at, last_event_id")
+    .eq("consumer", CONSUMIDOR_DO_CURSOR)
+    .maybeSingle();
+  if (error) {
+    logger.warn("[campanha] cursor da varredura não pôde ser lido; varrendo desde a mais antiga", {
+      motivo: error.message,
+    });
+    return null;
+  }
+  const linha = data as { last_created_at?: string | null; last_event_id?: string | null } | null;
+  if (!linha?.last_created_at || !linha.last_event_id) return null;
+  // `epoch` é o "começa do início": default da coluna e o que se grava ao fechar
+  // a volta. Comparar por data, e não por string: o PostgREST devolve o fuso
+  // como `+00:00` e o default do schema pode vir sem o `.000`.
+  if (new Date(linha.last_created_at).getTime() <= 0) return null;
+  return { startedAt: linha.last_created_at, id: linha.last_event_id };
+}
+
+/** Grava (ou apaga, com `null`) o cursor entre tiques. Nunca lança: é memória, não efeito. */
+async function gravarCursorDaVarredura(
+  admin: SupabaseClient,
+  cursor: CursorDaVarredura | null,
+): Promise<void> {
+  const { error } = await admin.from("watchdog_cursors").upsert(
+    {
+      consumer: CONSUMIDOR_DO_CURSOR,
+      last_created_at: cursor?.startedAt ?? CURSOR_DO_COMECO,
+      last_event_id: cursor?.id ?? ID_DO_COMECO,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "consumer" },
+  );
+  if (error) {
+    logger.warn("[campanha] cursor da varredura não pôde ser gravado; o próximo tique recomeça do início", {
+      motivo: error.message,
+    });
+  }
+}
 
 export async function rodarUmaRodadaDeCampanha(
   admin: SupabaseClient,
@@ -120,56 +254,137 @@ export async function rodarUmaRodadaDeCampanha(
   // fila é `fn_suspender_organizacao`, que falha os jobs pendentes.
   const promovidas = await promoverAgendadas(admin, agora);
 
-  const { data: campanhas, error: falhaDaBusca } = await admin
-    .from("campaigns")
-    .select(COLUNAS_DA_CAMPANHA_COM_EMBED)
-    .eq("status", "running")
-    .eq("organizations.status", STATUS_OPERANTE)
-    .order("started_at", { ascending: true })
-    .limit(NUMEROS_POR_RODADA * 3);
-  if (falhaDaBusca) {
-    // Sem isto a falha virava "nada_a_fazer": indistinguível de rodada vazia.
-    logger.warn("[campanha] busca das campanhas em andamento falhou", { motivo: falhaDaBusca.message });
-    return { ...VAZIA, promovidas, detalhe: "busca_falhou" };
-  }
-  // `as unknown as`: a lista de colunas é montada por concatenação, e o tipo
-  // gerado do PostgREST só sabe inferir literal — o mesmo caminho que
-  // `lib/asaas/*` já usa para tabela que ainda não está em `database.types.ts`.
-  // ponytail: o `ehOperante` aqui é cinto — o banco já cortou; ele só segura o
-  // dia em que alguém tirar o filtro da consulta.
-  const emExecucao = ((campanhas ?? []) as unknown as Array<
-    CampanhaRow & { organizations?: { status?: string | null } | Array<{ status?: string | null }> | null }
-  >).filter((campanha) => ehOperante(statusDaOrgEmbutida(campanha.organizations)));
-  if (emExecucao.length === 0) {
-    return promovidas > 0 ? { ...VAZIA, promovidas, detalhe: "promovidas" } : VAZIA;
-  }
-
-  const numerosAtendidos = new Set<string>();
+  // ─── A varredura: PÁGINAS, e não uma janela única (#4495) ───
+  //
+  // A leitura era `order(started_at asc).limit(30)`, e a decisão `ocupaONumero`
+  // vinha DEPOIS do corte. Trinta campanhas paradas no próprio ritmo (teto
+  // diário, janela, intervalo) não ocupam número nenhum — mas consumiam a janela
+  // inteira, e a 31ª não era lida em tique nenhum: nem para despachar, nem para
+  // revalidar o contato que pediu bloqueio.
+  //
+  // A paginação é por CURSOR `(started_at, id)`, não por `range()`: campanha que
+  // conclui ou é pausada sai do conjunto DURANTE a varredura, e um deslocamento
+  // numérico deslizaria e pularia a seguinte. A varredura para em três lugares:
+  // no teto de números (o anti-ban de sempre), na página VAZIA (fim provado) e
+  // no orçamento de páginas, que é o custo máximo por tique.
+  //
+  // O cursor atravessa o TIQUE (ver `CONSUMIDOR_DO_CURSOR`): quem para no
+  // orçamento deixa gravado onde parou, e o tique seguinte continua dali em vez
+  // de reler as mesmas 300 e nunca chegar à 301ª. Quem para no teto de números
+  // ou no fim da lista apaga o cursor, e a próxima rodada volta a começar pela
+  // campanha mais antiga.
+  const principaisOcupados = new Set<string>();
+  const numerosQueFalaram = new Set<string>();
   const total: ResultadoDaRodada = { ...VAZIA, promovidas, detalhe: "" };
   const detalhes: string[] = [];
 
-  for (const campanha of emExecucao) {
-    // Um número, uma mensagem por rodada. A campanha mais antiga do número ganha
-    // a vez: sem isso, a última criada poderia monopolizar a fila para sempre.
-    if (numerosAtendidos.has(campanha.channel_session_id)) continue;
-    if (numerosAtendidos.size >= NUMEROS_POR_RODADA) break;
+  const cursorLido = await lerCursorDaVarredura(admin);
+  let cursor: CursorDaVarredura | null = cursorLido;
+  let paginas = 0;
+  let ultimaPaginaCheia = false;
 
-    try {
-      const r = await rodarUmaCampanha(admin, campanha, agora);
-      total.enviadas += r.enviadas;
-      total.pulados += r.pulados;
-      total.concluidas += r.concluidas;
-      detalhes.push(`${campanha.id.slice(0, 8)}:${r.detalhe}`);
-      if (ocupaONumero(r)) numerosAtendidos.add(campanha.channel_session_id);
-    } catch (err) {
-      const motivo = err instanceof Error ? err.message : String(err);
-      logger.warn("[campanha] rodada falhou", { campanha: campanha.id, motivo });
-      detalhes.push(`${campanha.id.slice(0, 8)}:erro`);
-      numerosAtendidos.add(campanha.channel_session_id);
+  while (paginas < PAGINAS_POR_RODADA) {
+    let consulta = admin
+      .from("campaigns")
+      .select(COLUNAS_DA_CAMPANHA_COM_EMBED)
+      .eq("status", "running")
+      .eq("organizations.status", STATUS_OPERANTE)
+      .order("started_at", { ascending: true })
+      .order("id", { ascending: true })
+      .limit(CAMPANHAS_POR_PAGINA);
+    if (cursor) {
+      consulta = consulta.or(
+        `started_at.gt.${cursor.startedAt},and(started_at.eq.${cursor.startedAt},id.gt.${cursor.id})`,
+      );
     }
+    const { data: campanhas, error: falhaDaBusca } = await consulta;
+    if (falhaDaBusca) {
+      // Sem isto a falha virava "nada_a_fazer": indistinguível de rodada vazia.
+      logger.warn("[campanha] busca das campanhas em andamento falhou", { motivo: falhaDaBusca.message });
+      return { ...VAZIA, promovidas, detalhe: "busca_falhou" };
+    }
+    // `as unknown as`: a lista de colunas é montada por concatenação, e o tipo
+    // gerado do PostgREST só sabe inferir literal — o mesmo caminho que
+    // `lib/asaas/*` já usa para tabela que ainda não está em `database.types.ts`.
+    const linhas = (campanhas ?? []) as unknown as Array<
+      CampanhaRow & { organizations?: { status?: string | null } | Array<{ status?: string | null }> | null }
+    >;
+    if (linhas.length === 0) {
+      // Fim provado por página VAZIA — o mesmo critério de `lib/supabase/pagina.ts`.
+      // Página curta não serve: se `max_rows` for menor que a página, ela vem
+      // curta sem que a tabela tenha acabado.
+      ultimaPaginaCheia = false;
+      break;
+    }
+    paginas += 1;
+    ultimaPaginaCheia = linhas.length === CAMPANHAS_POR_PAGINA;
+    const ultimaDaLinha = linhas[linhas.length - 1];
+    cursor = ultimaDaLinha?.started_at ? { startedAt: ultimaDaLinha.started_at, id: ultimaDaLinha.id } : null;
+
+    // ponytail: o `ehOperante` aqui é cinto — o banco já cortou; ele só segura o
+    // dia em que alguém tirar o filtro da consulta.
+    const emExecucao = linhas.filter((campanha) => ehOperante(statusDaOrgEmbutida(campanha.organizations)));
+
+    for (const campanha of emExecucao) {
+      // Um número, uma mensagem por rodada. A campanha mais antiga do número ganha
+      // a vez: sem isso, a última criada poderia monopolizar a fila para sempre.
+      if (principaisOcupados.has(campanha.channel_session_id)) continue;
+      // O teto conta os principais, não a união com `numerosQueFalaram`: toda
+      // campanha que fala ocupa o principal dela (e eles são distintos), então
+      // |numerosQueFalaram| <= |principaisOcupados|. A união contava 2 por campanha
+      // que sai pelo vinculado e matava de fome a 6ª em diante.
+      if (principaisOcupados.size >= NUMEROS_POR_RODADA) break;
+
+      try {
+        const r = emTransmissao(campanha)
+          ? await rodarCampanhaEmTransmissao(admin, campanha, agora)
+          : emRajada(campanha)
+            ? await rodarCampanhaEmRajada(admin, campanha, numerosQueFalaram)
+            : await rodarUmaCampanha(admin, campanha, agora, numerosQueFalaram);
+        total.enviadas += r.enviadas;
+        total.pulados += r.pulados;
+        total.concluidas += r.concluidas;
+        detalhes.push(`${campanha.id.slice(0, 8)}:${r.detalhe}`);
+        if (ocupaONumero(r)) principaisOcupados.add(campanha.channel_session_id);
+        // O número que FALOU nesta rodada, que no rodízio pode não ser o principal
+        // (#3112): sem isto, outra campanha que divide o vinculado mandava por ele
+        // de novo no mesmo tique. A rajada fala em vários envios, e pode ter saído
+        // por mais de um número: entram todos.
+        for (const numero of numerosQueAFalaUsou(r)) numerosQueFalaram.add(numero);
+      } catch (err) {
+        const motivo = err instanceof Error ? err.message : String(err);
+        logger.warn("[campanha] rodada falhou", { campanha: campanha.id, motivo });
+        detalhes.push(`${campanha.id.slice(0, 8)}:erro`);
+        principaisOcupados.add(campanha.channel_session_id);
+      }
+    }
+
+    if (principaisOcupados.size >= NUMEROS_POR_RODADA) break;
+    // Sem `started_at` não há chave para a página seguinte: o cursor não anda, e
+    // insistir devolveria as mesmas linhas.
+    if (!cursor) break;
   }
 
-  total.detalhe = detalhes.join(" ") || "nada_a_fazer";
+  const parouNoOrcamento =
+    paginas >= PAGINAS_POR_RODADA && ultimaPaginaCheia && principaisOcupados.size < NUMEROS_POR_RODADA;
+
+  if (parouNoOrcamento) {
+    // A fila foi lida até o limite do tique, e não até o fim. Dizer isso é o que
+    // impede o operador de concluir que não havia mais campanha.
+    logger.warn("[campanha] varredura parou no orçamento de páginas", { paginas, campanhas: detalhes.length });
+    detalhes.push("varredura:orcamento");
+  }
+
+  // Quem continua de onde parou: só quem parou no orçamento E tem chave para a
+  // próxima página. Qualquer outro desfecho (teto de números, fim da lista,
+  // última linha sem `started_at`) devolve a varredura à campanha mais antiga no
+  // tique seguinte — é assim que a antiguidade volta a mandar.
+  const proximoCursor = parouNoOrcamento && cursor ? cursor : null;
+  if (proximoCursor?.startedAt !== cursorLido?.startedAt || proximoCursor?.id !== cursorLido?.id) {
+    await gravarCursorDaVarredura(admin, proximoCursor);
+  }
+
+  total.detalhe = detalhes.join(" ") || (promovidas > 0 ? "promovidas" : "nada_a_fazer");
   return total;
 }
 
@@ -218,6 +433,8 @@ interface DestinatarioRow {
   contact_id: string;
   recipient_address: string | null;
   rendered_body: string | null;
+  /** `{ nome, modelo? }` — com modelo, os valores congelados na preparação. */
+  variables: unknown;
   contacts: {
     id: string;
     name: string | null;
@@ -251,23 +468,96 @@ export function ocupaONumero(r: { concluidas: number; detalhe: string }): boolea
   return true;
 }
 
+/** Por onde a campanha falou na rodada: o envio de sempre devolve um número; a rajada, todos os dela. */
+function numerosQueAFalaUsou(r: { detalhe: string; numero?: string; numeros?: readonly string[] }): readonly string[] {
+  return r.numeros ?? (r.numero ? [r.numero] : []);
+}
+
+/** Os próximos pendentes da campanha cuja vez chegou, na ordem da fila. */
+async function pendentesDaCampanha(
+  admin: SupabaseClient,
+  campanhaId: string,
+  agora: Date,
+  quantos: number,
+): Promise<DestinatarioRow[]> {
+  const { data } = await admin
+    .from("campaign_recipients")
+    .select(
+      "id, contact_id, recipient_address, rendered_body, variables, " +
+        "contacts(id, name, display_name, phone_number, is_blocked, is_personal, is_anonymized, consent)",
+    )
+    .eq("campaign_id", campanhaId)
+    .eq("status", "pending")
+    .or(`next_attempt_at.is.null,next_attempt_at.lte.${agora.toISOString()}`)
+    .order("created_at", { ascending: true })
+    .limit(quantos);
+  return (data ?? []) as unknown as DestinatarioRow[];
+}
+
+/** Velocidade rápida só com modelo: o CHECK da 0711 garante, e o despacho confere de novo. */
+function emRajada(campanha: CampanhaRow): boolean {
+  return campanha.velocidade === "rapida" && campanha.message_mode === "template";
+}
+
+/**
+ * Transmissão só com modelo, como a rápida. Quem manda é o provedor; a rodada
+ * entrega a lista e depois acompanha o relatório (`transmissao.ts`).
+ */
+function emTransmissao(campanha: CampanhaRow): boolean {
+  return campanha.velocidade === "transmissao" && campanha.message_mode === "template";
+}
+
+/**
+ * A rodada de uma campanha RÁPIDA: o envio de sempre, repetido em rajada no
+ * prazo da rodada. As regras (ritmo, lotes, quando parar) estão em `rajada.ts`.
+ *
+ * `numerosJaUsados` são os números por onde OUTRAS campanhas já falaram nesta
+ * rodada (#3112): saem do rodízio de cada envio da rajada. Os que a própria
+ * rajada usa não entram ali durante ela — senão ela parava no segundo envio —, e
+ * voltam no desfecho (`numeros`), para as campanhas seguintes da rodada.
+ */
+async function rodarCampanhaEmRajada(
+  admin: SupabaseClient,
+  campanha: CampanhaRow,
+  numerosJaUsados: ReadonlySet<string>,
+): Promise<{ enviadas: number; pulados: number; concluidas: number; detalhe: string; numeros: string[] }> {
+  return rodarEmRajada<DestinatarioRow>(
+    {
+      buscarLote: (quantos) => pendentesDaCampanha(admin, campanha.id, new Date(), quantos),
+      enviarUm: (alvo) => rodarUmaCampanha(admin, campanha, new Date(), numerosJaUsados, alvo),
+      aindaEmAndamento: async () => {
+        const { data } = await admin.from("campaigns").select("status").eq("id", campanha.id).maybeSingle();
+        return (data as { status?: string } | null)?.status === "running";
+      },
+      concluirSeAcabou: () => rodarUmaCampanha(admin, campanha, new Date(), numerosJaUsados),
+      agora: () => Date.now(),
+      esperar: (ms) => new Promise((ok) => setTimeout(ok, ms)),
+    },
+    RAJADA,
+  );
+}
+
 async function rodarUmaCampanha(
   admin: SupabaseClient,
   campanha: CampanhaRow,
   agora: Date,
-): Promise<{ enviadas: number; pulados: number; concluidas: number; detalhe: string }> {
-  const { data: fila } = await admin
-    .from("campaign_recipients")
-    .select(
-      "id, contact_id, recipient_address, rendered_body, " +
-        "contacts(id, name, display_name, phone_number, is_blocked, is_personal, is_anonymized, consent)",
-    )
-    .eq("campaign_id", campanha.id)
-    .eq("status", "pending")
-    .or(`next_attempt_at.is.null,next_attempt_at.lte.${agora.toISOString()}`)
-    .order("created_at", { ascending: true })
-    .limit(1);
-  const alvo = (fila ?? [])[0] as DestinatarioRow | undefined;
+  numerosJaUsados: ReadonlySet<string>,
+  /** A rajada escolhe o destinatário do lote; sem ele, o primeiro da fila. */
+  escolhido?: DestinatarioRow,
+): Promise<{ enviadas: number; pulados: number; concluidas: number; detalhe: string; numero?: string }> {
+  // Campanha com modelo: uma falha que vale para o ENVIO INTEIRO (modelo
+  // pausado, número restringido, pagamento) chega pelo webhook, depois do envio.
+  // Cada envio seguinte seria a mesma falha, e o número perde qualidade a cada
+  // uma — a campanha para aqui, com o motivo, antes do próximo.
+  if (campanha.message_mode === "template") {
+    const parada = await falhaQueParaACampanha(admin, campanha);
+    if (parada) {
+      await pausarPorFalha(admin, campanha.id, parada, agora);
+      return { enviadas: 0, pulados: 0, concluidas: 0, detalhe: `pausada:${parada.codigo}` };
+    }
+  }
+
+  const alvo = escolhido ?? (await pendentesDaCampanha(admin, campanha.id, agora, 1))[0];
 
   if (!alvo) {
     // Nada pendente AGORA não é o mesmo que nada pendente: pode haver gente
@@ -353,7 +643,9 @@ async function rodarUmaCampanha(
   // cada 60s no total, com um número ou com cinco.
   const pool = getRequestPool();
   const ritmo: RitmoDaCampanha = {
-    intervaloSegundos: campanha.intervalo_segundos,
+    // Na rápida o intervalo não vale: a rajada tem o próprio espaçamento, e um
+    // intervalo de campanha a reduziria a uma mensagem por rodada.
+    intervaloSegundos: emRajada(campanha) ? null : campanha.intervalo_segundos,
     janelaInicioHora: campanha.janela_inicio_hora,
     janelaFimHora: campanha.janela_fim_hora,
     tetoDiario: campanha.teto_diario,
@@ -368,7 +660,12 @@ async function rodarUmaCampanha(
   // que a janela usa. Com `setUTCHours`, o "dia" virava 21h no horário de
   // Brasília — DENTRO da janela de envio —, e uma campanha que já tinha batido
   // o teto diário voltava a enviar com uma hora de janela pela frente.
-  const estado = await estadoDeEnvio(admin, campanha.id, agora, knobsDoPrincipal.knobs.timezone);
+  // Sem intervalo nem teto, o estado não decide nada — e na rajada lê-lo seria
+  // reler todos os enviados do dia a cada mensagem.
+  const usaEstado = ritmo.intervaloSegundos !== null || ritmo.tetoDiario !== null || ritmo.tetoHorario !== null;
+  const estado = usaEstado
+    ? await estadoDeEnvio(admin, campanha.id, agora, knobsDoPrincipal.knobs.timezone)
+    : { ultimoEnvio: null, enviadasHoje: 0, enviadasNaUltimaHora: 0 };
   const doRitmo = podeMandarAgora(ritmo, estado, agora, knobsDoPrincipal.knobs.timezone);
   if (!doRitmo.pode) {
     // Espera não é falha: grava QUANDO tentar de novo para a fila não ser varrida
@@ -384,6 +681,14 @@ async function rodarUmaCampanha(
     return { enviadas: 0, pulados: 0, concluidas: 0, detalhe: `ritmo:${doRitmo.motivo}` };
   }
 
+  // Quantos balões esta pessoa vai receber, medido no texto congelado (a
+  // saudação do render não cria parágrafo). O teto do número é conferido para
+  // TODOS eles antes de começar: parar no meio por teto entregaria meia mensagem.
+  const comModelo = campanha.message_mode === "template";
+  const dividir = !comModelo && campanha.split_messages === true;
+  const congelado = alvo.rendered_body ?? campanha.message_body ?? "";
+  const baloesPrevistos = baloesDaCampanha(congelado, dividir).length;
+
   // ─── O RODÍZIO: qual número fala com esta pessoa ───
   const disponiveis: NumeroDisponivel[] = [];
   const knobsPorNumero = new Map<string, Awaited<ReturnType<typeof loadChannelKnobs>>>();
@@ -396,11 +701,11 @@ async function rodarUmaCampanha(
 
     const { data: canal } = await admin
       .from("channel_sessions")
-      .select("daily_message_limit, status")
+      .select("daily_message_limit, status, provider")
       .eq("organization_id", campanha.organization_id)
       .eq("id", sessionId)
       .maybeSingle();
-    const linha = canal as { daily_message_limit: number | null; status: string } | null;
+    const linha = canal as { daily_message_limit: number | null; status: string; provider: string | null } | null;
     // Número fora do ar não entra no rodízio: mandar por ele seria fabricar uma
     // mensagem presa em `sending` que o recovery depois marca como falha.
     if (!linha || linha.status !== "WORKING") continue;
@@ -413,8 +718,25 @@ async function rodarUmaCampanha(
     const decisao = decidePacing({
       now: agora,
       knobs: k.knobs,
-      state: estadoDoNumero,
+      // O último balão tem de caber no teto: conferir como se os anteriores já
+      // tivessem saído. Com um balão só, é o estado de sempre.
+      //
+      // A mesma conta vale para `abordagensToday`: a campanha é disparo de
+      // abordagem (o motor lê `abordagem` omitido como "conta"), e com a opção
+      // `tetoSoAbordagem` ligada é ESSA contagem que decide — somar só em
+      // `sentToday` deixaria os balões anteriores de fora e a rodada passaria do
+      // teto de abordagem por (balões - 1).
+      state: {
+        ...estadoDoNumero,
+        sentToday: estadoDoNumero.sentToday + baloesPrevistos - 1,
+        abordagensToday:
+          (estadoDoNumero.abordagensToday ?? estadoDoNumero.sentToday) + baloesPrevistos - 1,
+      },
       crmDailyLimit: linha.daily_message_limit ?? null,
+      // Aquecimento e teto anti-ban são do número por QR. O oficial não é banido
+      // por volume — quem limita ali é a plataforma (nível de mensagens) —, e o
+      // ritmo próprio da campanha (intervalo, janela, tetos) continua valendo.
+      banRisk: canalTemRiscoDeBanimento(linha.provider),
     });
     disponiveis.push({
       sessionId,
@@ -422,7 +744,11 @@ async function rodarUmaCampanha(
         linha.daily_message_limit === null
           ? null
           : Math.max(0, linha.daily_message_limit - estadoDoNumero.sentToday),
-      podeAgora: decisao.allow,
+      // `allow` com `waitMs > 0` é "ainda não": falta o intervalo do número.
+      // A rodada não espera dentro do tique (o `before-send` do agente espera;
+      // a prospecção reagenda) — o número fica de fora e volta no próximo. E o
+      // número que já falou nesta rodada, por outra campanha, também (#3112).
+      podeAgora: decisao.allow && decisao.waitMs === 0 && !numerosJaUsados.has(sessionId),
       ultimoEnvio: estadoDoNumero.lastSentAt,
     });
   }
@@ -456,12 +782,53 @@ async function rodarUmaCampanha(
   // de ser a do instante em que a mensagem SAI, no fuso do canal. Montá-la na
   // preparação produziria "bom dia" numa mensagem enviada à tarde — foi o
   // defeito do primeiro piloto.
-  const congelado = alvo.rendered_body ?? campanha.message_body ?? "";
-  const corpo = renderizar(
-    congelado,
-    { nome: nomeDoContato(contato) },
-    { agora, fuso: knobs.timezone },
-  ).texto;
+  //
+  // Com modelo não há saudação: o texto é o do modelo aprovado com os valores
+  // congelados na preparação, e é ele que fica na conversa para o agente ler.
+  const valoresDoModelo = comModelo ? valoresCongelados(alvo.variables) : null;
+  if (comModelo && valoresDoModelo === null) {
+    await admin
+      .from("campaign_recipients")
+      .update({ status: "failed", last_error_code: "modelo_sem_valores", sending_at: null })
+      .eq("id", alvo.id)
+      .eq("status", "sending");
+    return { enviadas: 0, pulados: 0, concluidas: 0, detalhe: "falha:modelo_sem_valores" };
+  }
+  const corpo = comModelo
+    ? congelado
+    : renderizar(congelado, { nome: nomeDoContato(contato) }, { agora, fuso: knobs.timezone }).texto;
+  // ─── A mídia da campanha por QR (#5310) ───
+  // A URL é assinada por destinatário (validade de 24 h), o arquivo é o mesmo
+  // para a lista inteira. Falha de preparo FALHA o destinatário: entregar a
+  // mensagem "só com texto" seria mandar algo diferente do que foi configurado.
+  const midiaDaCampanha = comModelo ? null : lerMidiaDaCampanha(campanha);
+  const midia = await prepararMidiaDaCampanha(admin, campanha.organization_id, midiaDaCampanha);
+  if (midia && !midia.ok) {
+    await admin
+      .from("campaign_recipients")
+      .update({
+        status: "failed",
+        last_error_code: "midia_indisponivel",
+        last_error_detail: midia.motivo.slice(0, 300),
+        sending_at: null,
+      })
+      .eq("id", alvo.id)
+      .eq("status", "sending");
+    return { enviadas: 0, pulados: 0, concluidas: 0, detalhe: "falha:midia_indisponivel" };
+  }
+
+  const conteudo: ConteudoDoEnvio = comModelo
+    ? {
+        type: "template",
+        template_name: campanha.provider_template_name ?? "",
+        template_language: campanha.provider_template_language ?? "",
+        template_values: valoresDoModelo ?? {},
+        body: corpo,
+      }
+    : conteudoDeEnvioDaCampanha({
+        corpo,
+        midia: midia && midia.ok ? { tipo: midia.tipo, mime: midia.mime, url: midia.url } : null,
+      });
 
   try {
     const boundary = await beginServiceAtOrigin(
@@ -475,35 +842,86 @@ async function rodarUmaCampanha(
       .update({ conversation_id: boundary.conversation_id, channel_session_id: sessionEscolhida })
       .eq("id", alvo.id);
 
-    const mensagem = await sendMessageHandler(
-      admin,
-      {
-        organization_id: campanha.organization_id,
-        serviceBoundary: boundary,
-        proactiveContext: { organizationId: campanha.organization_id, contactId: alvo.contact_id },
-        actor: { type: "webhook_source", id: `campaign:${campanha.id}` },
-        requestId: `campaign:${campanha.id}:${alvo.id}`,
-        internalMessageId: messageId,
-      } as Parameters<typeof sendMessageHandler>[1],
-      {
-        conversation_id: boundary.conversation_id,
-        type: "text",
-        body: corpo,
-        metadata: {
-          source: "campaign",
-          campaign_id: campanha.id,
-          campaign_recipient_id: alvo.id,
-          campaign_content_version: campanha.content_version,
-          idempotency_key: `campaign:${alvo.id}`,
-        },
-      } as Parameters<typeof sendMessageHandler>[2],
-    );
-    await recordSend(pool, campanha.organization_id, sessionEscolhida, agora);
+    // O 1º balão leva as chaves de sempre (id da mensagem, requestId,
+    // idempotência): com a divisão desligada o envio é byte a byte o de antes.
+    // Os seguintes ganham o índice nas chaves, para uma repetição não os fundir.
+    // `maxBaloes = baloesPrevistos`: o teto foi conferido para esse número.
+    // Com mídia a mensagem é UMA: o texto vai como legenda dela. Dividir em
+    // balões repetiria o arquivo em cada um (e o provider só aceita mídia com
+    // legenda no primeiro envio).
+    const baloes =
+      comModelo || midia ? [corpo] : baloesDaCampanha(corpo, dividir, baloesPrevistos);
+    const relogioDosBaloes = Date.now();
+    const { primeira, desfecho: mensagem, indiceDoDesfecho } = await enviarEmBaloes(baloes, {
+      enviar: (texto, i) =>
+        sendMessageHandler(
+          admin,
+          {
+            organization_id: campanha.organization_id,
+            serviceBoundary: boundary,
+            proactiveContext: { organizationId: campanha.organization_id, contactId: alvo.contact_id },
+            actor: { type: "webhook_source", id: `campaign:${campanha.id}` },
+            requestId: i === 0 ? `campaign:${campanha.id}:${alvo.id}` : `campaign:${campanha.id}:${alvo.id}:${i}`,
+            internalMessageId: i === 0 ? messageId : randomUUID(),
+          } as Parameters<typeof sendMessageHandler>[1],
+          {
+            conversation_id: boundary.conversation_id,
+            ...conteudo,
+            ...(conteudo.type === "text" ? { body: texto } : {}),
+            metadata: {
+              source: "campaign",
+              campaign_id: campanha.id,
+              campaign_recipient_id: alvo.id,
+              campaign_content_version: campanha.content_version,
+              idempotency_key: i === 0 ? `campaign:${alvo.id}` : `campaign:${alvo.id}:${i}`,
+            },
+          } as Parameters<typeof sendMessageHandler>[2],
+        ),
+      // Cada balão entra no ledger no instante em que SAIU: o throttle do próximo
+      // envio do número conta a partir do último registro, e gravar todos com o
+      // `agora` da rodada deixava o destinatário seguinte sair a menos de
+      // `throttleMs` do último balão (medido na prova de tela: 941 ms). O 1º
+      // balão segue com `agora`, como o envio único de antes.
+      registrar: (i) =>
+        recordSend(
+          pool,
+          campanha.organization_id,
+          sessionEscolhida,
+          i === 0 ? agora : new Date(agora.getTime() + (Date.now() - relogioDosBaloes)),
+        ),
+      // Pausa curta e fixa no ritmo anti-ban do número, nunca o intervalo da
+      // campanha: este laço é dividido por todas as campanhas da instalação.
+      esperar: () => new Promise((ok) => setTimeout(ok, pausaEntreBaloes(knobs))),
+    });
 
     // O desfecho vem do ESTADO da mensagem, nunca da ausência de exceção — o
-    // handler marca `failed` e devolve normalmente.
-    const status = (mensagem as { status?: string }).status;
+    // handler marca `failed` e devolve normalmente. Com balões, o desfecho é o
+    // do primeiro que falhou (ou o do último, se todos saíram).
+    const status = mensagem.status;
     const falhou = status === "failed";
+    const erro = mensagem;
+    const codigoDaFalha = falhou ? codigoDaPlataforma(erro.error_code, erro.error_message) : null;
+
+    // O provedor ou a plataforma pediram para DESACELERAR (429 do parceiro,
+    // 130429 da plataforma). A mensagem não saiu e não tem nada de errado: o
+    // destinatário volta para a fila e sai na próxima rodada. Falhá-lo tiraria
+    // a pessoa da campanha por pressa nossa — o risco que a rajada cria.
+    // Só no 1º balão: se um balão seguinte foi o barrado, a pessoa já recebeu o
+    // começo, e voltar à fila reenviaria esse começo.
+    if (falhou && indiceDoDesfecho === 0 && ehLimiteDeVelocidade(codigoDaFalha, erro.error_message)) {
+      await admin
+        .from("campaign_recipients")
+        .update({
+          status: "pending",
+          sending_at: null,
+          next_attempt_at: new Date(agora.getTime() + 60_000).toISOString(),
+          last_error_code: "limite_de_velocidade",
+          last_error_detail: (erro.error_message ?? "").slice(0, 300) || null,
+        })
+        .eq("id", alvo.id)
+        .eq("status", "sending");
+      return { enviadas: 0, pulados: 0, concluidas: 0, detalhe: `limite:${codigoDaFalha ?? "429"}` };
+    }
     // `.eq("status","sending")` porque o ack pode ter chegado ANTES desta linha:
     // o trigger já teria avançado o destinatário para `sent`/`delivered`, e
     // escrever por cima o rebaixaria.
@@ -512,25 +930,46 @@ async function rodarUmaCampanha(
       .update({
         status: falhou ? "failed" : "sent",
         sent_at: falhou ? null : agora.toISOString(),
-        last_error_code: falhou ? "send_failed" : null,
+        // O código da PLATAFORMA quando há (131050, 132015…): é ele que a tela
+        // traduz em motivo e que decide se a campanha para.
+        last_error_code: falhou ? (codigoDaFalha ?? "send_failed") : null,
+        last_error_detail: falhou ? (erro.error_message ?? null) : null,
         // O `message_id` só pode ser gravado AQUI: a coluna tem FK para
         // `messages`, e a linha da mensagem só existe depois do envio. Gravá-lo
         // antes — que era o desenho original, para o trigger de ack sempre achar
         // o destinatário — viola a FK e a reserva falha inteira.
-        message_id: (mensagem as { id?: string }).id ?? messageId,
+        message_id: primeira.id ?? messageId,
       })
       .eq("id", alvo.id)
       .eq("status", "sending");
+
+    if (falhou && falhaDoEnvioInteiro(codigoDaFalha)) {
+      await pausarPorFalha(
+        admin,
+        campanha.id,
+        { codigo: codigoDaFalha!, detalhe: fraseDaFalha(codigoDaFalha, erro.error_message) },
+        agora,
+      );
+      return { enviadas: 0, pulados: 0, concluidas: 0, detalhe: `pausada:${codigoDaFalha}` };
+    }
 
     return {
       enviadas: falhou ? 0 : 1,
       pulados: 0,
       concluidas: 0,
       detalhe: `enviado:${status ?? "?"}:${escolha.motivo}`,
+      numero: sessionEscolhida,
     };
   } catch (err) {
     logger.warn("[campanha] envio falhou", { campanha: campanha.id, destinatario: alvo.id });
-    return { enviadas: 0, pulados: 0, concluidas: 0, detalhe: await registrarExcecaoDoEnvio(admin, alvo.id, err) };
+    // A exceção pode ter vindo depois de a mensagem sair: o número conta como usado.
+    return {
+      enviadas: 0,
+      pulados: 0,
+      concluidas: 0,
+      detalhe: await registrarExcecaoDoEnvio(admin, alvo.id, err),
+      numero: sessionEscolhida,
+    };
   }
 }
 
@@ -657,32 +1096,73 @@ async function numeroDoHistorico(
   return linha?.channel_session_id ?? null;
 }
 
-/** Quantas saíram hoje e na última hora, mais o último envio — o estado do ritmo. */
-export async function estadoDeEnvio(
-  admin: SupabaseClient,
-  campanhaId: string,
-  agora: Date,
-  fuso: string,
-): Promise<{ ultimoEnvio: Date | null; enviadasHoje: number; enviadasNaUltimaHora: number }> {
-  // O dia do teto diário é o dia DO CLIENTE, como o resto do ritmo. Ver a nota
-  // no chamador: `setUTCHours` fazia o dia virar 21h em `America/Sao_Paulo`.
-  const inicioDoDia = dayStartInTz(agora, fuso);
-  const { data } = await admin
-    .from("campaign_recipients")
-    .select("sent_at")
-    .eq("campaign_id", campanhaId)
-    .not("sent_at", "is", null)
-    .gte("sent_at", inicioDoDia.toISOString())
-    .order("sent_at", { ascending: false });
-
-  const enviados = (data ?? []).map((r) => new Date((r as { sent_at: string }).sent_at));
-  const umaHoraAtras = agora.getTime() - 3_600_000;
-  return {
-    ultimoEnvio: enviados[0] ?? null,
-    enviadasHoje: enviados.length,
-    enviadasNaUltimaHora: enviados.filter((d) => d.getTime() >= umaHoraAtras).length,
-  };
-}
-
 /** Exportado só para a tela e o teste lerem a mesma frase do motivo. */
 export { TEXTO_DA_EXCLUSAO };
+
+
+/** Os valores do modelo congelados em `variables.modelo`, ou `null` se não há. */
+function valoresCongelados(variables: unknown): Record<string, string> | null {
+  if (!variables || typeof variables !== "object") return null;
+  const modelo = (variables as Record<string, unknown>).modelo;
+  if (!modelo || typeof modelo !== "object" || Array.isArray(modelo)) return null;
+  const saida: Record<string, string> = {};
+  for (const [k, v] of Object.entries(modelo as Record<string, unknown>)) {
+    if (typeof v === "string") saida[k] = v;
+  }
+  return saida;
+}
+
+/**
+ * A falha que vale para o envio inteiro, chegada DEPOIS do envio (webhook), desde
+ * que a campanha começou ou foi retomada. "Desde a retomada" importa: quem
+ * corrigiu o modelo e retomou não pode ver a campanha parar de novo pela falha
+ * velha que causou a primeira pausa.
+ */
+export async function falhaQueParaACampanha(
+  admin: SupabaseClient,
+  campanha: Pick<CampanhaRow, "id" | "started_at" | "paused_at">,
+): Promise<{ codigo: string; detalhe: string | null } | null> {
+  const desde = [campanha.started_at, campanha.paused_at]
+    .filter((d): d is string => typeof d === "string")
+    .sort()
+    .pop();
+  let consulta = admin
+    .from("campaign_recipients")
+    .select("last_error_code, last_error_detail")
+    .eq("campaign_id", campanha.id)
+    .eq("status", "failed")
+    .order("updated_at", { ascending: false })
+    .limit(20);
+  if (desde) consulta = consulta.gt("updated_at", desde);
+  const { data } = await consulta;
+  for (const linha of (data ?? []) as Array<{ last_error_code: string | null; last_error_detail: string | null }>) {
+    const codigo = codigoDaPlataforma(linha.last_error_code, linha.last_error_detail);
+    if (falhaDoEnvioInteiro(codigo)) {
+      return { codigo: codigo!, detalhe: fraseDaFalha(codigo, linha.last_error_detail) };
+    }
+  }
+  return null;
+}
+
+/**
+ * Pausa por falha do envio inteiro, com o motivo em `failure_code`/`failure_detail`
+ * — a tela de detalhe mostra a frase, e retomar é decisão de quem opera, depois
+ * de corrigir (o modelo, o pagamento, a qualidade do número).
+ */
+async function pausarPorFalha(
+  admin: SupabaseClient,
+  campanhaId: string,
+  falha: { codigo: string; detalhe: string | null },
+  agora: Date,
+): Promise<void> {
+  await admin
+    .from("campaigns")
+    .update({
+      status: "paused",
+      paused_at: agora.toISOString(),
+      failure_code: falha.codigo,
+      failure_detail: falha.detalhe,
+    })
+    .eq("id", campanhaId)
+    .eq("status", "running");
+}

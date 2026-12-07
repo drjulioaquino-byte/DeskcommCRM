@@ -8,6 +8,7 @@ import type { ModelosDaConta } from './modelos-citados';
 import { recusaDeMotivoForaDoVocabulario } from '../leads/motivo-da-perda';
 import { capabilitiesOf, transportaMensagem, type ChannelProvider } from '../channels/capabilities';
 import { CUSTO_NO_MOTOR, TETO_DE_PASSOS_DO_MOTOR } from './custo-no-motor';
+import { horarioDaEsperaValido } from './espera-no-horario';
 
 /**
  * Structural publish validator for follow-up flow graphs.
@@ -54,6 +55,15 @@ export const PUBLISH_ERROR_CODES = [
   // Regra de data (item 14): sem o campo do negócio ela não tem o que comparar
   // e responderia `false` para sempre, sem dizer por quê.
   'campo_de_data_ausente',
+  // Espera com horário (`ate_o_horario`): início depois do fim, nenhum dia ou
+  // hora torta — o motor não teria como obedecer e terminaria a espera na
+  // duração crua, calado (`espera-no-horario.ts` falha aberta).
+  'horario_da_espera_invalido',
+  // #5346 — espera por data (`until_lead_date`) apontando para um campo que não
+  // é de data no funil: a régua de calendário leria qualquer texto como ausência
+  // e o fluxo seguiria calado pela `sem_data`, com a tela prometendo "retomar no
+  // dia". Quem existe em `pipelines.settings.fields` com `type: 'date'`.
+  'campo_de_data_inexistente',
 ] as const;
 export type PublishErrorCode = (typeof PUBLISH_ERROR_CODES)[number];
 
@@ -117,12 +127,16 @@ export interface ContextoDoPublish {
    */
   roteiro?: RoteiroDoPublish;
   /**
-   * Alguma conexão da organização só aceita modelo APROVADO com a janela de 24 h
-   * fechada? Só aí o plano B (`fallback_template_id`) de uma mensagem por IA
-   * depois de 24 h de espera tem o que fazer — em runtime ele só sai com a janela
-   * fechada (`janelaFechada` em followup-turn.ts). Num canal sem janela, exigi-lo
-   * travaria o publish: o seletor do plano B só oferece modelos aprovados, e esse
-   * canal não os tem. Ausente = exige (o comportamento de antes).
+   * Alguma conexão da organização EXIGE modelo aprovado com a janela de 24 h
+   * fechada — canal que tem a regra da janela E tem catálogo de definições
+   * aprovadas a oferecer (`algumCanalExigeModeloForaDaJanela`, #3109)? Só aí o
+   * plano B (`fallback_template_id`) de uma mensagem por IA depois de 24 h de
+   * espera tem o que fazer — em runtime ele só sai com a janela fechada
+   * (`janelaFechada` em followup-turn.ts). Num canal sem janela, ou num canal
+   * que fecha a janela mas não tem modelo aprovado nenhum (o canal social de
+   * Instagram/Facebook), exigi-lo travaria o publish sem oferecer saída: o
+   * seletor do plano B só oferece modelos aprovados. Ausente = exige (o
+   * comportamento de antes).
    */
   exigeModeloForaDaJanela?: boolean;
   /**
@@ -135,6 +149,14 @@ export interface ContextoDoPublish {
    * existem na organização (`carregaModelosCitados`). Ausente = não confere.
    */
   modelos?: ModelosDaConta;
+  /**
+   * #5346 — as CHAVES dos campos de data declarados nos funis da organização
+   * (`pipelines.settings.fields`, `type: 'date'`). Com ela, publicar uma espera
+   * por data apontando para campo que não existe é recusado; sem ela a
+   * conferência de existência não roda (mesma doutrina de `etapas`: o que só o
+   * banco sabe chega injetado, nunca adivinhado).
+   */
+  camposDeData?: ReadonlySet<string>;
 }
 
 /** Chave do dicionário (a rota traduz): a frase não cita id, que a pessoa não lê. */
@@ -175,14 +197,37 @@ export function avisosDoGatilho(trigger: TriggerConfig | undefined): PublishVali
 }
 
 /**
- * `true` quando algum dos providers das conexões da organização recusa texto
- * livre fora da janela. Provider que esta imagem não conhece (ou que não manda
- * mensagem) não conta: por ele não sai follow-up nenhum.
+ * `true` quando alguma conexão da organização EXIGE modelo aprovado fora da
+ * janela de 24 h — a única situação em que o plano B (`fallback_template_id`) de
+ * uma mensagem por IA depois de 24 h tem o que fazer.
+ *
+ * ─── Não basta o canal ter janela (#3109) ─────────────────────────────────
+ *
+ * A versão anterior perguntava só `!freeformOutsideWindow`. O canal social de
+ * Instagram/Facebook fecha a janela (`freeformOutsideWindow: false`, MEDIDO: a
+ * Meta recusa a ENTREGA com 131047) e mesmo assim NÃO tem catálogo de definições
+ * aprovadas (`requiresTemplates: false` — não há WABA por trás dele). Nessa conta
+ * o seletor do plano B nasce vazio: não existe modelo aprovado a escolher, e a
+ * exigência fica impossível de cumprir. Como a conta era da ORGANIZAÇÃO INTEIRA,
+ * uma conexão social reprovava o publish de um fluxo que só roda no WhatsApp por
+ * QR (canal sem janela) — e nem com plano B nem sem ele havia configuração
+ * válida para publicar.
+ *
+ * Então as duas perguntas entram juntas, e a segunda é a que faltava: o canal tem
+ * a REGRA da janela E tem DEFINIÇÕES aprovadas para oferecer? Sem catálogo, o
+ * plano B não é exigência — é impossibilidade, e recusar a publicação não
+ * destrava nenhuma configuração: quem trata o que acontece com a mensagem livre
+ * fora da janela num contato de canal social é o envio, não o publish.
+ *
+ * Provider que esta imagem não conhece (ou que não manda mensagem) não conta: por
+ * ele não sai follow-up nenhum.
  */
 export function algumCanalExigeModeloForaDaJanela(providers: readonly (string | null)[]): boolean {
-  return providers.some(
-    (p) => transportaMensagem(p) && !capabilitiesOf(p as ChannelProvider).freeformOutsideWindow
-  );
+  return providers.some((p) => {
+    if (!transportaMensagem(p)) return false;
+    const caps = capabilitiesOf(p as ChannelProvider);
+    return !caps.freeformOutsideWindow && caps.requiresTemplates;
+  });
 }
 
 export interface RoteiroDoPublish {
@@ -401,13 +446,24 @@ export const CONTA_NO_TETO: Record<NodeType, boolean> = {
 };
 
 function waitMs(config: Extract<FlowNode, { type: 'wait' }>['config']): number {
-  return config.mode === 'fixed' ? config.duration_ms : config.max_ms;
+  if (config.mode === 'fixed') return config.duration_ms;
+  // #5346 — a espera por data não tem teto em ms dentro do grafo: o alvo é a
+  // data do lead. Contá-la como espera LONGA é o conservador da régua (toda
+  // ação por IA depois dela precisa do plano B de template), e é o que a
+  // feature é: "me chama em 15 dias" nunca é um toque curto.
+  if (config.mode === 'until_lead_date') return LONG_WAIT_THRESHOLD_MS;
+  return config.max_ms;
 }
 
 /** A wait node whose duration meets the 5min floor required to break a cycle. */
 function isSufficientWaitNode(node: FlowNode): boolean {
   if (node.type === 'match_reply') return node.config.grace_timeout_ms >= MIN_CYCLE_WAIT_MS;
   if (node.type !== 'wait') return false;
+  // #5346 — a espera por data NÃO quebra ciclo sozinha: sem data no campo (ou
+  // com data passada) ela avança no mesmo tick, e um ciclo que contasse com ela
+  // giraria a cada passo até o teto do motor. Quem liga o loop põe uma espera
+  // com duração garantida dentro dele.
+  if (node.config.mode === 'until_lead_date') return false;
   return node.config.mode === 'fixed'
     ? node.config.duration_ms >= MIN_CYCLE_WAIT_MS
     : node.config.min_ms >= MIN_CYCLE_WAIT_MS;
@@ -891,10 +947,18 @@ function conferirTags(
  * Vale nos DOIS modos do nó: nenhuma destas formas funciona em fluxo antigo
  * também, então recusá-las não reprova nada que esteja decidindo de verdade.
  */
+/**
+ * As faixas que existem no banco (`crm_lead_scores.ai_probability_band`). O
+ * código de erro é o mesmo de "valor não numérico" de propósito: para quem lê o
+ * publish, o que importa é que a regra não decide — não uma taxonomia nova.
+ */
+const FAIXAS_PUBLICAVEIS = new Set(['frio', 'morno', 'quente']);
+
 function conferirRegras(
   node: Extract<FlowNode, { type: 'condition' }>,
   contexto: ContextoDoPublish,
-  errors: PublishValidationError[]
+  errors: PublishValidationError[],
+  nosDeTarefa: ReadonlySet<string>,
 ): void {
   node.config.checks.forEach((check, i) => {
     const regra = `Regra ${i + 1}`;
@@ -930,6 +994,38 @@ function conferirRegras(
       return;
     }
 
+    // A tarefa do fluxo (#5345): `key` é o nó `internal_task` que criou a
+    // tarefa, e sem ele a regra não tem QUAL tarefa perguntar — ela publicaria
+    // sempre falsa, e o envio que ela deveria barrar sairia calado.
+    if (check.field === 'task_status') {
+      if ((check.key ?? '').trim() === '') {
+        errors.push({
+          ...ancora,
+          code: 'empty_check_value',
+          message: `${regra}: escolha qual tarefa do fluxo esta regra consulta.`,
+        });
+        return;
+      }
+      // O nó da tarefa foi apagado (ou nunca foi `internal_task`): a regra
+      // perguntaria por uma tarefa que este fluxo nunca cria e responderia
+      // sempre falso.
+      if (!nosDeTarefa.has((check.key ?? '').trim())) {
+        errors.push({
+          ...ancora,
+          code: 'empty_check_value',
+          message: `${regra}: a tarefa escolhida não é mais de um nó «Lembrete interno» deste fluxo — escolha outra.`,
+        });
+        return;
+      }
+      if (valor !== 'sim' && valor !== 'nao') {
+        errors.push({
+          ...ancora,
+          code: 'empty_check_value',
+          message: `${regra}: a tarefa do fluxo se responde com “sim” ou “não”.`,
+        });
+      }
+    }
+
     if (valor === '') {
       errors.push({ ...ancora, code: 'empty_check_value', message: `${regra} sem valor: preencha ou remova a regra.` });
       return;
@@ -942,6 +1038,27 @@ function conferirRegras(
         ...ancora,
         code: 'check_value_not_number',
         message: `${regra}: “${valor}” não é um número de passos.`,
+      });
+      return;
+    }
+    // A nota é 0..100 no banco (`condicao-por-nota.ts` responde `false` fora
+    // disso): publicar "sessenta" daria uma regra que nunca é verdadeira.
+    if (check.field === 'ai_probability') {
+      const nota = Number(valor);
+      if (!Number.isFinite(nota) || nota < 0 || nota > 100) {
+        errors.push({
+          ...ancora,
+          code: 'check_value_not_number',
+          message: `${regra}: a nota de chance de compra é um número de 0 a 100.`,
+        });
+        return;
+      }
+    }
+    if (check.field === 'ai_probability_band' && !FAIXAS_PUBLICAVEIS.has(valor)) {
+      errors.push({
+        ...ancora,
+        code: 'check_value_not_number',
+        message: `${regra}: escolha a faixa (frio, morno ou quente).`,
       });
       return;
     }
@@ -1109,6 +1226,52 @@ export function validateFlowForPublish(
     }
   }
 
+  // Espera com horário: o rascunho aceita o horário torto (o painel grava a cada
+  // clique — ver `horarioDaEsperaSchema`), a publicação não. Um horário que não
+  // dá para obedecer viraria "sem horário" no motor, e o toque sairia de
+  // madrugada com a tela dizendo o contrário.
+  for (const node of [...nodes].sort(byId)) {
+    if (node.type !== 'wait' || node.config.mode !== 'fixed') continue;
+    const horario = node.config.ate_o_horario;
+    if (horario === undefined || horarioDaEsperaValido(horario)) continue;
+    errors.push({
+      node_id: node.id,
+      code: 'horario_da_espera_invalido',
+      message: `Nó "${node.id}": o horário da espera precisa de pelo menos um dia e de um início antes do fim.`,
+    });
+  }
+
+  // #5346 — espera por data: a chave é obrigatória no publish (mesma régua de
+  // `lead_date.key` na condição: rascunho com campo em branco salva, publicado
+  // não tem o que ler), e se a organização informou os campos de data dos seus
+  // funis, a chave precisa existir entre eles com tipo `date`.
+  for (const node of [...nodes].sort(byId)) {
+    if (node.type !== 'wait' || node.config.mode !== 'until_lead_date') continue;
+    const chave = (node.config.key ?? '').trim();
+    if (chave === '') {
+      errors.push({
+        node_id: node.id,
+        code: 'campo_de_data_ausente',
+        message: `Nó "${node.id}": escolha o campo do negócio que guarda a data da retomada.`,
+      });
+      continue;
+    }
+    if (contexto.camposDeData !== undefined && !contexto.camposDeData.has(chave)) {
+      errors.push({
+        node_id: node.id,
+        code: 'campo_de_data_inexistente',
+        message: `Nó "${node.id}": o campo «${chave}» não é um campo de data dos funis desta conta — escolha outro.`,
+      });
+    }
+    if (node.config.ate_o_horario !== undefined && !horarioDaEsperaValido(node.config.ate_o_horario)) {
+      errors.push({
+        node_id: node.id,
+        code: 'horario_da_espera_invalido',
+        message: `Nó "${node.id}": o horário da espera precisa de pelo menos um dia e de um início antes do fim.`,
+      });
+    }
+  }
+
   // Cobertura por ramo — SÓ no modo 'per_check'. É deliberado que o modo
   // combinado fique de fora: hoje nenhuma regra exige aresta por resultado num
   // nó de condição, e passar a exigir reprovaria no publish fluxos v1 que estão
@@ -1120,8 +1283,9 @@ export function validateFlowForPublish(
     cobrirRamos(node, outgoing, errors, nomes);
   }
 
+  const nosDeTarefa = new Set(nodes.filter((n) => n.type === 'internal_task').map((n) => n.id));
   for (const node of [...nodes].sort(byId)) {
-    if (node.type === 'condition') conferirRegras(node, contexto, errors);
+    if (node.type === 'condition') conferirRegras(node, contexto, errors, nosDeTarefa);
   }
 
   // #2065 — os nós de ação nascem sem destino (o rascunho valida só a forma) e

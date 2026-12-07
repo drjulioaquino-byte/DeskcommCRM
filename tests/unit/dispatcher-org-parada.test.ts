@@ -25,20 +25,27 @@ import {
 import { drainEventLog } from "@/lib/event-log/drain";
 import { ensureHandlersRegistered } from "@/lib/event-log/register-handlers";
 import { pinoReintentoHandler } from "@/lib/channels/zernio/pino-reintento.handler";
+import { reenvioDesaceleradoHandler } from "@/lib/messaging/reenvio-desacelerado.handler";
 import { automationRulesHandler } from "@/lib/automation/engine.handler";
 import { campanhaRespostaHandler } from "@/lib/campanhas/resposta.handler";
 import { cobrancaSinalHandler } from "@/lib/cobranca/sinal.handler";
 import { conversaoDeVendaHandler } from "@/lib/conversoes/envio.handler";
 import { conversaoDeQualificacaoHandler } from "@/lib/conversoes/qualificacao.handler";
 import { conversaoDeEtapaMetaHandler } from "@/lib/conversoes/etapa-meta.handler";
+import { conversaoDeNascimentoMetaHandler } from "@/lib/conversoes/nascimento-meta.handler";
+import { conversaoDeCliqueMetaHandler } from "@/lib/conversoes/clique-meta.handler";
+import { avisoDeAgendamentoNoWhatsAppHandler } from "@/lib/agenda/aviso-de-agendamento.handler";
 import { avisoDeCasoAoSuporteHandler } from "@/lib/escalacao/aviso-ao-suporte.handler";
+import { avisoDeHandoffHandler } from "@/lib/escalacao/aviso-de-handoff.handler";
 import { casoNaCentralHandler } from "@/lib/escalacao/caso-na-central.handler";
+import { retomadaAoDevolverHandler } from "@/lib/escalacao/retomada-ao-devolver.handler";
 import { followupGatilhoCasoHandler } from "@/lib/followup/gatilho-caso.handler";
 import { followupGatilhoEtapaHandler } from "@/lib/followup/gatilho-etapa.handler";
 import { followupGatilhoLeadHandler } from "@/lib/followup/gatilho-lead.handler";
 import { followupGatilhoPresencaHandler } from "@/lib/followup/gatilho-presenca.handler";
 import { followupGatilhoRetornoHandler } from "@/lib/followup/gatilho-retorno.handler";
 import { followupReactivityHandler } from "@/lib/followup/reactivity.handler";
+import { followupSaidaDaEtapaHandler } from "@/lib/followup/saida-da-etapa.handler";
 import { avisoDeEtapaHandler } from "@/lib/leads/aviso-de-etapa.handler";
 import { avisoAoDonoDaCarteira } from "@/lib/carteira/aviso-ao-dono";
 import { comandaDoGanhoHandler } from "@/lib/financeiro/comanda-do-ganho.handler";
@@ -52,6 +59,7 @@ import { lgpdRedactHandler } from "@/workers/lgpd-redact-worker.handler";
 import { mediaDeriveHandler } from "@/workers/media-derive-worker.handler";
 import { mediaPersistHandler } from "@/workers/media-persist-worker.handler";
 import { ragIndexerHandler } from "@/workers/rag-indexer.handler";
+import { nuvemshopOrderHandler } from "@/workers/nuvemshop-order.handler";
 
 const RODA: EventHandler[] = [
   followupReactivityHandler,
@@ -66,6 +74,18 @@ const RODA: EventHandler[] = [
   // #2591 — tarefa interna para o dono da carteira: escrita no próprio banco,
   // sem rede, roda com a organização parada (mesma régua do aviso de etapa).
   avisoAoDonoDaCarteira,
+  // Saiu da etapa: desagenda o toque que ela armou. Escrita interna, sem rede —
+  // e o lado SEGURO de uma organização parada (toque armado voltaria em rajada
+  // na reativação, fora de contexto).
+  followupSaidaDaEtapaHandler,
+  // #5435 — pedido da loja: ENTRADA do webhook sendo materializada no banco,
+  // como o `mediaPersistHandler`. Revisado quando o handler passou a buscar o
+  // pedido na API da loja: a rede aqui é LEITURA do estado do pedido na loja da
+  // própria organização (1 req/evento, 2 req/s por loja), não saída para o
+  // cliente nem gasto por mensagem. `pula` gravaria `consumed_by` e o pedido
+  // nunca voltaria — a Nuvemshop não reenvia o webhook e a reativação não
+  // reprocessa (spec §1.3).
+  nuvemshopOrderHandler,
 ];
 
 const PULA: EventHandler[] = [
@@ -82,11 +102,19 @@ const PULA: EventHandler[] = [
   followupGatilhoPresencaHandler,
   webPushInboundHandler,
   avisoDeCasoAoSuporteHandler,
+  avisoDeHandoffHandler,
   avisoDePropostaNoWhatsAppHandler,
+  avisoDeAgendamentoNoWhatsAppHandler,
   conversaoDeVendaHandler,
   conversaoDeQualificacaoHandler,
   conversaoDeEtapaMetaHandler,
+  conversaoDeNascimentoMetaHandler,
+  conversaoDeCliqueMetaHandler,
   pinoReintentoHandler,
+  // Reenviar a mensagem que o canal mandou desacelerar é falar com o cliente.
+  reenvioDesaceleradoHandler,
+  // Retomar ao devolver: o desfecho é um turno que fala com o cliente.
+  retomadaAoDevolverHandler,
 ];
 
 const PREFIXO_DE_TESTE = "teste-org-parada";

@@ -44,7 +44,7 @@ const CONTATO = {
   email: null,
   email_normalized: null,
   phone_number: "+5511999998888",
-  cpf_hash: null,
+  cpf_available: false,
   birthdate: null,
   is_blocked: false,
   is_personal: false,
@@ -70,24 +70,39 @@ const CONTATO = {
 
 /** O corpo que a rota devolve, tipado pelo retorno dela. */
 const CORPO_DA_ROTA: ApiSuccess<CreateContactResult> = {
-  data: { contact: CONTATO, action: "created" },
+  data: {
+    contact: CONTATO,
+    action: "created",
+    // Ficha manual com telefone: a rota abre a conversa (#5335). O diálogo não
+    // lê o campo; completá-lo é o que mantém o corpo fiel a `CreateContactResult`.
+    conversa: { aberta: true, conversationId: "conv-77" },
+  },
 };
 
 function envolver(ui: ReactNode) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 }
 
 beforeEach(() => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(
-      async () =>
-        new Response(JSON.stringify(CORPO_DA_ROTA), {
-          status: 201,
+    vi.fn(async (url: unknown) => {
+      // O diálogo passou a sugerir etiquetas: a rota do vocabulário devolve a
+      // lista crua (`{ data: string[] }`) e responde ANTES do corpo do POST.
+      if (String(url).includes("/api/v1/contact-tags")) {
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
           headers: { "content-type": "application/json" },
-        }),
-    ),
+        });
+      }
+      return new Response(JSON.stringify(CORPO_DA_ROTA), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }),
   );
 });
 
@@ -101,7 +116,12 @@ describe("NewContactDialog · onCriado", () => {
     const onCriado = vi.fn();
     const user = userEvent.setup();
     envolver(
-      <NewContactDialog open onOpenChange={vi.fn()} nomeInicial="Joana Prado" onCriado={onCriado} />,
+      <NewContactDialog
+        open
+        onOpenChange={vi.fn()}
+        nomeInicial="Joana Prado"
+        onCriado={onCriado}
+      />,
     );
 
     await user.type(screen.getByLabelText(/Telefone/i), "+5511999998888");

@@ -30,8 +30,10 @@ import { generateText, stepCountIs, streamText, type LanguageModel, type StopCon
 // Fonte única do endpoint — a mesma constante que o registry de produção usa.
 // Repetir a URL aqui criaria dois lugares para consertar quando ela mudar.
 import {
+  AIMLAPI_ENDPOINT,
   cabecalhosDeAtribuicaoOpenRouter,
   DEEPSEEK_ENDPOINT,
+  fetchDoProvedor,
   OPENAI_CODEX_ENDPOINT,
   OPENROUTER_ENDPOINT,
   REQUESTY_ENDPOINT,
@@ -44,6 +46,7 @@ import { fetchParaDestinoDaOrganizacao } from "@/lib/automation/destinos-interno
 import { decidirElegibilidadeDaConversaViaSupabase } from "@/lib/ai/elegibilidade/consulta-supabase";
 import { ttlDaAutorizacaoMs } from "@/lib/ai/elegibilidade/gate";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { enderecoDaUltimaRecebida } from "@/lib/channels/endereco-da-ultima-recebida";
 import { audit } from "@/lib/audit";
 import type { McpAuthResult } from "@/lib/mcp/auth";
 import type { McpContext } from "@/lib/mcp/types";
@@ -57,6 +60,7 @@ import { finalizeHandoff } from "./handoff";
 import { loadHistoryWithBudget } from "./history";
 import { mintEphemeralToken, revokeEphemeralToken } from "./mcp_token";
 import { carregarServidorMcpExternoDoTurno } from "@/lib/mcp/servidor-externo/carregar";
+import { carregarServidoresDoAgenteNoTurno } from "@/lib/mcp/servidor-externo/do-agente/carregar";
 import { pickToolsFromMcp, type RuntimeHandoffSignal } from "./tools";
 import { modulosLigados } from "@/lib/instalacao/modulos";
 import { capacidadesDaOrganizacao } from "@/lib/organizacao/capacidades";
@@ -228,6 +232,13 @@ export function buildModel(
     // Requesty: roteador OpenAI-compatível, pelo mesmo `.chat()` do registry.
     case "requesty":
       return createOpenAI({ apiKey, baseURL: REQUESTY_ENDPOINT }).chat(modelId);
+    // AI/ML API: o mesmo transporte contido do registry (chave só para `api.aimlapi.com`).
+    case "aimlapi":
+      return createOpenAI({
+        apiKey,
+        baseURL: AIMLAPI_ENDPOINT,
+        fetch: fetchDoProvedor(AIMLAPI_ENDPOINT),
+      }).chat(modelId);
     // Provedor personalizado (#1642): o endereço vem da credencial, junto da
     // chave. SEM endereço a chamada é RECUSADA — ensaio que fosse para a
     // OpenAI com a chave de um gateway privado diria que o produto não
@@ -240,7 +251,13 @@ export function buildModel(
       }
       // Endereço escolhido pela empresa: mesma régua de destino do turno do
       // agente (`providers.ts`), senão o ensaio seria a porta para a rede interna.
-      return createOpenAI({ apiKey, baseURL: baseUrl, fetch: fetchParaDestinoDaOrganizacao() }).chat(modelId);
+      // Accept: application/json — ver o provedor `custom` de `providers.ts`.
+      return createOpenAI({
+        apiKey,
+        baseURL: baseUrl,
+        fetch: fetchParaDestinoDaOrganizacao(),
+        headers: { Accept: "application/json" },
+      }).chat(modelId);
     default:
       throw new Error(`unsupported_provider: ${provider}`);
   }
@@ -254,6 +271,20 @@ function totalUsage(steps: ReadonlyArray<{ usage?: { inputTokens?: number; outpu
     outputTokens += s.usage?.outputTokens ?? 0;
   }
   return { inputTokens, outputTokens };
+}
+
+/**
+ * O uso de cada passo, na forma que `computeCostCents` lê para aplicar o degrau
+ * do Haiku 5.5 POR REQUISIÇÃO (#5239). O total do turno não é a régua: um turno
+ * de vários passos curtos somaria mais de 100 mil e sairia a 5× indevidamente.
+ */
+function passosParaCusto(
+  steps: ReadonlyArray<{ usage?: { inputTokens?: number; outputTokens?: number } }>,
+) {
+  return steps.map((s) => ({
+    inputTokens: s.usage?.inputTokens,
+    outputTokens: s.usage?.outputTokens,
+  }));
 }
 
 export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
@@ -474,13 +505,14 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
       const { data: convRaw } = await admin
         .from("conversations")
         .select(
-          `id, group_chat_id, is_group, contacts:contact_id(phone_number, wa_identity, wa_lid), channel_sessions:channel_session_id(${CHANNEL_SESSION_REF_COLUMNS})`,
+          `id, contact_id, group_chat_id, is_group, contacts:contact_id(phone_number, wa_identity, wa_lid), channel_sessions:channel_session_id(${CHANNEL_SESSION_REF_COLUMNS})`,
         )
         .eq("id", run.conversation_id)
         .eq("organization_id", run.organization_id)
         .maybeSingle();
       const conv = convRaw as unknown as {
         id: string;
+        contact_id: string | null;
         group_chat_id: string | null;
         is_group: boolean;
         contacts: { phone_number: string | null; wa_identity: string | null; wa_lid: string | null } | null;
@@ -490,12 +522,22 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
         // Mesmo seam do handler de envio: quem sabe de que coluna sai o ref da
         // sessão, e como o telefone vira endereço, é `lib/channels/`.
         waSessionName = conv.channel_sessions ? resolveSessionRef(conv.channel_sessions) : null;
+        // Ficha com telefone extra: a resposta volta pelo número que a pessoa
+        // escreveu. A porta de canal decide quem tem isso.
+        const ultimoRecebidoChatId = await enderecoDaUltimaRecebida(admin, {
+          provider: conv.channel_sessions?.provider,
+          isGroup: conv.is_group,
+          organizationId: run.organization_id,
+          conversationId: conv.id,
+          contactId: conv.contact_id,
+        });
         chatId = getAdapter(conv.channel_sessions?.provider ?? DEFAULT_CHANNEL_PROVIDER).resolveRecipient({
           isGroup: conv.is_group,
           groupChatId: conv.group_chat_id,
           phoneNumber: conv.contacts?.phone_number,
           waIdentity: conv.contacts?.wa_identity,
           waLid: conv.contacts?.wa_lid,
+          ultimoRecebidoChatId,
         });
       }
 
@@ -640,6 +682,20 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
           : {}),
       },
     );
+    // Servidores MCP DO AGENTE (migration 9095). `[]` sem rede quando a versão
+    // não escolheu ferramenta de nenhum deles. OAuth por contato só carrega
+    // com contato do turno; os de chave seguem a mesma opção do agente acima.
+    const servidoresDoAgente = await carregarServidoresDoAgenteNoTurno(
+      admin,
+      run.organization_id,
+      run.agent_id,
+      version.tool_ids ?? [],
+      {
+        ...(contatoDoTurno ? { contatoDoTurno } : {}),
+        ...(run.conversation_id ? { conversaDoTurno: run.conversation_id } : {}),
+        ...(agent?.config?.mcp_externo_no_atendimento === true ? { noAtendimento: true } : {}),
+      },
+    );
     const tools = pickToolsFromMcp({
       supabase: admin,
       ctx,
@@ -653,6 +709,7 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
       capacidadesLigadas: await capacidadesDaOrganizacao(admin, run.organization_id),
       handoffSignal,
       ...(servidorExterno ? { servidorMcpExterno: servidorExterno } : {}),
+      ...(servidoresDoAgente.length > 0 ? { servidoresDoAgente } : {}),
       ...(contatoDoTurno ? { contatoDoTurno } : {}),
     });
 
@@ -688,6 +745,9 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
         model: version.model,
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
+        steps: passosParaCusto(
+          steps as Array<{ usage?: { inputTokens?: number; outputTokens?: number } }>,
+        ),
       });
       // Preço desconhecido (`null`) não estoura o limite por chamada: sem
       // número não se compara contra o teto — e também não é contado como 0
@@ -740,6 +800,9 @@ export async function runAgent(input: RunAgentInput): Promise<RunAgentResult> {
       model: version.model,
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
+      steps: passosParaCusto(
+        result.steps as Array<{ usage?: { inputTokens?: number; outputTokens?: number } }>,
+      ),
     });
     const latencyMs = Date.now() - startedAt;
     const trace = serializeSteps(result.steps as never);

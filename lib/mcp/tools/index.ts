@@ -10,29 +10,43 @@
  *  `apenasHumano` no catálogo — nunca alcançável pelo agente publicado).
  */
 import type { McpToolDefinition } from "../types";
+import { amigoTools } from "./amigo";
 import { TOOL_CATALOG, VALID_TOOL_IDS } from "./catalog";
-import { crmSearchContacts, crmGetContact, crmProposeContactField } from "./contacts";
+import { crmSearchContacts, crmGetContact, crmProposeContactField, crmUpdateContact } from "./contacts";
+import {
+  crmPauseAi,
+  crmResumeAi,
+  crmCloseConversation,
+  crmReopenConversation,
+} from "./comandos-de-conversa";
 import {
   crmListConversations,
+  crmCountConversations,
   crmGetConversation,
   crmGetConversationHistory,
   crmCreateConversationDraft,
 } from "./conversations";
 import {
   crmListLeads,
+  crmCountLeads,
   crmGetLead,
   crmCreateLead,
   crmUpdateLead,
   crmMoveLeadStage,
   crmRetomarLead,
+  crmProposeLeadFieldsFromDocument,
+  crmListLeadAttachments,
+  crmGetLeadAttachment,
 } from "./leads";
 import { crmGetPipelineForecast, crmListPipelines } from "./pipelines";
-import { crmSendWhatsappMessage } from "./messages";
+import { crmSendMaterial, crmSendWhatsappMessage } from "./messages";
+import { crmPublishWhatsappStatus } from "./status";
 import { crmStartConversationAndSend } from "./start-conversation";
 import {
   crmAssignConversation,
   crmManageTags,
   crmGetQueueStatus,
+  crmSetConversationSector,
 } from "./governance";
 import {
   crmListAvailableAttendants,
@@ -53,7 +67,9 @@ import {
 import { crmListContactOrders, crmSearchProducts } from "./comercio";
 import { crmGetHonorariosContrato, crmListHonorariosParcelas } from "./honorarios";
 import { crmDescribeExternalData, crmQueryExternalData } from "./dados-externos";
+import { crmConsultarReceita } from "./receitas-externas";
 import { crmListPrivacyRequests } from "./privacidade";
+import { crmGetProspectingSiteAudit } from "./prospeccao-site";
 import {
   crmArchiveStage,
   crmCreateStage,
@@ -65,6 +81,9 @@ import {
   crmListTags,
   crmListTeamMembers,
   crmListWebhookSourceEvents,
+  crmGetChannelStatus,
+  crmGetIgnoredDeviceMessages,
+  crmSetIgnoredDeviceMessages,
   crmListWebhookSources,
   crmRenderMessageTemplate,
   crmSetAutomationRuleActive,
@@ -83,6 +102,11 @@ import {
   crmSetAppointmentOutcome,
 } from "./agendamento";
 import {
+  crmCreateTask,
+  crmListTasks,
+  crmUpdateTask,
+} from "./tarefas";
+import {
   crmScheduleFollowup,
   crmEnrollFollowupFlow,
   crmCancelFollowup,
@@ -92,6 +116,18 @@ import {
   crmProposeReactivation,
 } from "./retencao";
 import { crmDraftProposal, crmPrepararProposta } from "./propostas";
+import {
+  crmGetAiAgentTurn,
+  crmGetAiAgentVersion,
+  crmListAiAgents,
+  crmPublishAiAgentVersion,
+  crmRollbackAiAgent,
+  crmSaveAiAgentDraft,
+  crmTestAiAgentVersion,
+} from "./agentes";
+import { crmSaveLeadDiagnosis } from "./diagnostico";
+// A exclusão de tarefa (#4516), a única que `./tarefas` não tem.
+import { crmDeleteTask } from "./tarefas-escrita";
 
 // Cast via `unknown` porque McpToolDefinition<TInput> nao e covariante
 // em TInput (handler usa TInput em posicao contravariante). Coletar
@@ -99,6 +135,8 @@ import { crmDraftProposal, crmPrepararProposta } from "./propostas";
 // nivel do array — o server core ja recebe args como `Record<string,
 // unknown>` e cada handler valida no Zod do registerTool.
 export const allTools: ReadonlyArray<McpToolDefinition> = [
+  // módulo opcional `amigo` — fora do catálogo quando desligado (`deModuloDesligado`)
+  ...amigoTools,
   // read
   crmListEventTypes,
   crmFindFreeSlots,
@@ -106,12 +144,25 @@ export const allTools: ReadonlyArray<McpToolDefinition> = [
   crmSearchContacts,
   crmGetContact,
   crmProposeContactField,
+  crmUpdateContact,
   crmListConversations,
+  crmCountConversations,
+  // #4517 — os quatro comandos da conversa, por token e pelo agente.
+  crmPauseAi,
+  crmResumeAi,
+  crmCloseConversation,
+  crmReopenConversation,
   crmGetConversation,
   crmGetConversationHistory,
   crmGetQueueStatus,
   crmListLeads,
+  crmCountLeads,
   crmGetLead,
+  // #4544 (item 2) — o documento anexado ao card: listar para descobrir o id,
+  // ler para tirar dali os valores. Entram logo depois do get_lead porque são a
+  // leitura do MESMO negócio, um nível abaixo.
+  crmListLeadAttachments,
+  crmGetLeadAttachment,
   crmListPipelines,
   crmGetPipelineForecast,
   crmSearchKnowledge,
@@ -126,7 +177,10 @@ export const allTools: ReadonlyArray<McpToolDefinition> = [
   crmPrepararProposta,
   crmDescribeExternalData,
   crmQueryExternalData,
+  crmConsultarReceita,
   crmListPrivacyRequests,
+  crmGetProspectingSiteAudit,
+  crmListTasks,
   // read — organizar a operação (W4)
   crmListStages,
   crmListTags,
@@ -134,6 +188,9 @@ export const allTools: ReadonlyArray<McpToolDefinition> = [
   crmRenderMessageTemplate,
   crmListWebhookSources,
   crmListWebhookSourceEvents,
+  crmGetChannelStatus,
+  crmGetIgnoredDeviceMessages,
+  crmSetIgnoredDeviceMessages,
   crmListAutomationRules,
   crmListAutomationRuns,
   crmListTeamMembers,
@@ -142,6 +199,10 @@ export const allTools: ReadonlyArray<McpToolDefinition> = [
   crmListAvailableAttendants,
   crmListHumanCases,
   crmGetHumanCase,
+  // read — editar os assistentes de IA (só admin; ver `./agentes.ts`)
+  crmListAiAgents,
+  crmGetAiAgentVersion,
+  crmGetAiAgentTurn,
   // write
   // A que consulta E marca numa chamada só vem primeiro: quando o cliente já deu
   // dia e hora, é o caminho curto, e é o que evita o turno morrer no meio (#831).
@@ -155,11 +216,23 @@ export const allTools: ReadonlyArray<McpToolDefinition> = [
   crmUpdateLead,
   crmMoveLeadStage,
   crmRetomarLead,
+  crmProposeLeadFieldsFromDocument,
+  // Diagnóstico da empresa na ficha do contato (decisão D7: grava direto).
+  crmSaveLeadDiagnosis,
   crmSendWhatsappMessage,
+  // #4129 — o material cadastrado da empresa, como documento. Serve ao wire
+  // (API/MCP); no turno, o envio é da nativa `send_message` com `material_id`.
+  crmSendMaterial,
+  // Status não é mensagem: não tem destinatário nem conversa, e quem publica
+  // escolhe um PÚBLICO. Vem logo depois do envio porque é a outra forma de
+  // alcançar o cliente pelo mesmo número.
+  crmPublishWhatsappStatus,
   crmStartConversationAndSend,
   crmCreateConversationDraft,
   crmAssignConversation,
   crmManageTags,
+  // #3881 — a triagem da IA escolhe a FILA da conversa (módulo `setores`).
+  crmSetConversationSector,
   // write — organizar a operação (W4)
   crmCreateStage,
   crmUpdateStage,
@@ -176,6 +249,15 @@ export const allTools: ReadonlyArray<McpToolDefinition> = [
   crmCloseHumanCase,
   crmResumeAiAttendance,
   crmDraftProposal,
+  // write — editar os assistentes de IA: rascunho, teste, publicar, reverter
+  crmSaveAiAgentDraft,
+  crmTestAiAgentVersion,
+  crmPublishAiAgentVersion,
+  crmRollbackAiAgent,
+  crmCreateTask,
+  crmUpdateTask,
+  // Apagar (#4516): a que o arquivo da main não traz.
+  crmDeleteTask,
   // handoff (special)
   crmRequestHumanHandoff,
 ] as unknown as ReadonlyArray<McpToolDefinition>;
