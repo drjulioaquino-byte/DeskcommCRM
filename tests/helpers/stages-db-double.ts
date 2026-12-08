@@ -47,6 +47,7 @@ export interface StageRow {
    */
   win_probability?: number | null;
   avisar_na_central?: boolean;
+  agent_id?: string | null;
   /**
    * O CRITÉRIO da etapa (#4836), a coluna que o agente lê por
    * `crm_list_stages`. Declarada aqui porque os testes do caminho
@@ -230,6 +231,10 @@ export interface DbOpts {
    * fonte, o caso do card mediria um quadro em que ninguém nunca escreveu.
    */
   conversations?: Array<Record<string, unknown>>;
+  /** Empresas (B2B) — o nome que o card mostra sob o título quando o módulo Empresas e pessoas está ligado. */
+  companies?: Array<Record<string, unknown>>;
+  /** Vínculos pessoa ↔ empresa (`company_people`) — a empresa do contato que tem `person_id`. */
+  companyPeople?: Array<Record<string, unknown>>;
   /** Erro do banco na n-ésima escrita (1-based), como o PostgREST devolveria. */
   writeError?: (n: number, table: string) => { code: string; message: string } | null;
   /** Erro do banco numa LEITURA, decidido pela tabela e pelos filtros `eq` dela. */
@@ -339,6 +344,8 @@ export interface Registro {
     automation_rules: Linha[];
     contacts: Linha[];
     conversations: Linha[];
+    companies: Linha[];
+    company_people: Linha[];
     followup_flow_pointers: Linha[];
     followup_flow_versions: Linha[];
     ai_agent_versions: Linha[];
@@ -413,6 +420,8 @@ export function makeDb(opts: DbOpts = {}): Registro {
       // #3611, fatia 2). Cada PR declarou a sua chave e o merge deixou duas
       // propriedades com o mesmo nome — a segunda apagava a primeira.
       conversations: [...(opts.conversations ?? []), ...(opts.conversas ?? [])] as Linha[],
+      companies: (opts.companies ?? []) as Linha[],
+      company_people: (opts.companyPeople ?? []) as Linha[],
       followup_flow_pointers: (opts.pointers ?? []) as Linha[],
       followup_flow_versions: (opts.flowVersions ?? []) as Linha[],
       ai_agent_versions: (opts.agentVersions ?? []) as Linha[],
