@@ -929,6 +929,12 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     motivo:
       "endpoint da API da Scavio que busca os lugares do Google Maps (`lib/prospecting/provedor-scavio.ts`), só para a organização que escolheu `scavio` em `settings.prospecting.provider`. É o destino do request, com a chave da PRÓPRIA organização — trocar pelo domínio do revendedor quebraria a chamada.",
   },
+  // ── prospecção: provedor `serper`, escolhido por organização ──
+  "google.serper.dev": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endpoint da API da Serper que busca os lugares do Google Maps (`lib/prospecting/provedor-serper.ts`), só para a organização que escolheu `serper` em `settings.prospecting.provider`. É o destino do request, com a chave da PRÓPRIA organização — trocar pelo domínio do revendedor quebraria a chamada.",
+  },
   // ── identificador de fio: NÃO é destino de chamada nem texto de tela ──────
   "s.whatsapp.net": {
     categoria: "PROTOCOLO",
@@ -1010,6 +1016,16 @@ const HOSTS_DECLARADOS: Record<string, EntradaDeHost> = {
     categoria: "FORNECEDOR",
     motivo:
       "API da Microsoft que a agenda do Outlook lê (#1754). O aplicativo é do cliente; o domínio é do fornecedor.",
+  },
+  "teams.microsoft.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endereço da reunião do Teams que o Graph devolve; o CRM só aceita o link se for deste domínio (`lib/agenda/microsoft/escrita.ts`, #1754).",
+  },
+  "teams.live.com": {
+    categoria: "FORNECEDOR",
+    motivo:
+      "endereço de reunião do Teams de conta pessoal; só é aceito como link se for deste domínio (`lib/agenda/microsoft/escrita.ts`, #1754).",
   },
   "login.microsoftonline.com": {
     categoria: "FORNECEDOR",

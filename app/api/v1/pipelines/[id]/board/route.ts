@@ -44,6 +44,14 @@ import { camposDeArquivoDoNegocio } from "@/lib/leads/campos-do-funil";
 import { diasDeRecorte, recortaEncerradosAntigos } from "@/lib/kanban/recorte-de-encerrados";
 import { anexarTarefasAosNegocios, type LinhaDaTarefaNoQuadro } from "@/lib/kanban/tarefas-no-quadro";
 import { withOwnerUserNames } from "@/lib/kanban/nome-do-dono";
+import { empresaNoCardLigada } from "@/lib/kanban/empresa-no-card-ligada";
+import {
+  anexarEmpresaDoContato,
+  type ContatoComEmpresa,
+  type EmpresaDoQuadro,
+  type VinculoDaPessoa,
+} from "@/lib/kanban/empresa-no-card";
+import { logger } from "@/lib/logger";
 import { buscaEmLotes } from "@/lib/supabase/em-lotes";
 import { lerPaginado, lerPaginadoEmLotes } from "@/lib/supabase/pagina";
 import { createClient } from "@/lib/supabase/server";
@@ -291,7 +299,7 @@ async function withConversas(
   const { data, error } = await buscaEmLotes(contactIds, (lote) =>
     supabase
       .from("conversations")
-      .select("id, contact_id, last_message_preview, last_message_at, unread_count_for_assignee, tags")
+      .select("id, contact_id, last_message_preview, last_message_at, unread_count_for_assignee, tags, channel_session_id")
       .eq("organization_id", organizationId)
       .in("contact_id", lote)
       .order("last_message_at", { ascending: false, nullsFirst: false }),
@@ -307,6 +315,7 @@ async function withConversas(
     last_message_at: string | null;
     unread_count_for_assignee: number | null;
     tags: string[] | null;
+    channel_session_id: string | null;
   }>) {
     // Os marcadores somam TODAS as conversas; a linha do card é só a mais recente.
     for (const tag of row.tags ?? []) {
@@ -321,6 +330,9 @@ async function withConversas(
       preview: row.last_message_preview,
       last_message_at: row.last_message_at,
       unread: row.unread_count_for_assignee ?? 0,
+      // #5469: o card do funil pinta o rótulo do canal pela cor do número; o id
+      // é o que liga o card à lista de canais (mesma cor da Inbox).
+      channel_session_id: row.channel_session_id ?? null,
     });
   }
 
@@ -375,7 +387,9 @@ async function withMarcadoresDoContato(
   const { data, error } = await buscaEmLotes(contactIds, (lote) =>
     supabase
       .from("contacts")
-      .select("id, tags, phone_number, email, custom_fields, is_anonymized, avatar_storage_path")
+      .select(
+        "id, tags, phone_number, email, custom_fields, is_anonymized, avatar_storage_path, name, display_name",
+      )
       .eq("organization_id", organizationId)
       .in("id", lote),
   );
@@ -426,30 +440,34 @@ async function withNextActions(
   ];
   if (contactIds.length === 0) return { leads, error: null };
 
-  const [{ data: estados, error: estadosErr }, { data: candidatos, error: candErr }] =
-    await Promise.all([
-      buscaEmLotes(contactIds, (lote) =>
-        supabase
-          .from("lead_state")
-          .select("contact_id, next_action, next_action_seq, updated_at")
-          .eq("organization_id", organizationId)
-          .in("contact_id", lote)
-          .not("next_action", "is", null),
-      ),
-      buscaEmLotes(contactIds, (lote) =>
-        supabase
-          .from("crm_leads")
-          .select(
-            "id, organization_id, pipeline_id, status, last_activity_at, created_at, contact_id",
-          )
-          .eq("organization_id", organizationId)
-          .eq("status", "open")
-          .in("contact_id", lote),
-      ),
-    ]);
+  const { data: estados, error: estadosErr } = await buscaEmLotes(contactIds, (lote) =>
+    supabase
+      .from("lead_state")
+      .select("contact_id, next_action, next_action_seq, updated_at")
+      .eq("organization_id", organizationId)
+      .in("contact_id", lote)
+      .not("next_action", "is", null),
+  );
   if (estadosErr) return { leads, error: estadosErr.message };
+  if (estados.length === 0) return { leads, error: null };
+
+  // Os candidatos SÓ de quem tem proposta (#4321): o roteador só olha os
+  // negócios do contato que está em `estados`. Pedi-los para o quadro inteiro
+  // custava uma consulta de `crm_leads` a cada 100 contatos em toda carga, para
+  // quase sempre descartar tudo.
+  const { data: candidatos, error: candErr } = await buscaEmLotes(
+    [...new Set((estados as EstadoDoContato[]).map((e) => e.contact_id))],
+    (lote) =>
+      supabase
+        .from("crm_leads")
+        .select(
+          "id, organization_id, pipeline_id, status, last_activity_at, created_at, contact_id",
+        )
+        .eq("organization_id", organizationId)
+        .eq("status", "open")
+        .in("contact_id", lote),
+  );
   if (candErr) return { leads, error: candErr.message };
-  if (!estados || estados.length === 0) return { leads, error: null };
 
   const { porLead, ambiguas } = roteiaProximasAcoes(
     estados as EstadoDoContato[],
@@ -578,6 +596,76 @@ async function withAnexos(
     leads: anexarAnexosAosNegocios(leads, linhas, campos) as Lead[],
     error: null,
     truncado,
+  };
+}
+
+/**
+ * Anexa o NOME DA EMPRESA do contato — só com o módulo Empresas e pessoas ligado (`crm_b2b`).
+ * Três leituras por QUADRO, em lote, nunca por card; nenhuma quando o módulo está desligado ou o quadro
+ * não tem contato. Falha aqui NÃO derruba o quadro (é exibição, como o nome do dono): o card só fica sem a
+ * empresa, e o motivo vai para o log sem dado pessoal. `organization_id` explícito em toda consulta: no
+ * caminho do token o cliente é o admin.
+ */
+async function withEmpresaDoContato(
+  supabase: SupabaseClient,
+  organizationId: string,
+  leads: Lead[],
+): Promise<{ leads: Lead[] }> {
+  const contactIds = [...new Set(leads.map((l) => l.contact_id).filter((c): c is string => !!c))];
+  if (contactIds.length === 0) return { leads };
+  if (!(await empresaNoCardLigada(organizationId))) return { leads };
+
+  const contatos = await buscaEmLotes(contactIds, (lote) =>
+    supabase
+      .from("contacts")
+      .select("id, person_id, company_id, is_anonymized")
+      .eq("organization_id", organizationId)
+      .in("id", lote),
+  );
+  if (contatos.error) {
+    logger.warn("[quadro] empresa do contato não lida (contatos)", { organizationId, erro: contatos.error.message });
+    return { leads };
+  }
+  const vivos = ((contatos.data ?? []) as ContatoComEmpresa[]).filter((c) => !c.is_anonymized);
+
+  const pessoas = [...new Set(vivos.map((c) => c.person_id).filter((p): p is string => !!p))];
+  // `truncado` é ignorado de propósito: só faltaria a empresa em algum card, nunca um card.
+  const vinculos = await lerPaginadoEmLotes<VinculoDaPessoa>(pessoas, (lote, inicio, fim, contar) =>
+    supabase
+      .from("company_people")
+      .select("person_id, company_id, is_primary, created_at, id", contar ? { count: "exact" } : undefined)
+      .eq("organization_id", organizationId)
+      .in("person_id", lote)
+      .order("created_at", { ascending: true })
+      .order("id")
+      .range(inicio, fim),
+  );
+  if (vinculos.erro) {
+    logger.warn("[quadro] empresa do contato não lida (vínculos)", { organizationId, erro: vinculos.erro });
+    return { leads };
+  }
+
+  const empresaIds = [
+    ...new Set(
+      [...vivos.map((c) => c.company_id), ...vinculos.linhas.map((v) => v.company_id)].filter(
+        (e): e is string => !!e,
+      ),
+    ),
+  ];
+  const empresas = await buscaEmLotes(empresaIds, (lote) =>
+    supabase
+      .from("companies")
+      .select("id, trade_name, legal_name")
+      .eq("organization_id", organizationId)
+      .in("id", lote),
+  );
+  if (empresas.error) {
+    logger.warn("[quadro] empresa do contato não lida (empresas)", { organizationId, erro: empresas.error.message });
+    return { leads };
+  }
+
+  return {
+    leads: anexarEmpresaDoContato(leads, vivos, vinculos.linhas, (empresas.data ?? []) as EmpresaDoQuadro[]),
   };
 }
 
@@ -834,10 +922,18 @@ async function responder(
   // vigiam (`kanban-atalho-conversa`, `funil-mostra-dados-do-cliente`,
   // `funil-filtro-de-tag-le-as-duas-caixas`). A ordem não muda o resultado: cada
   // etapa só acrescenta o próprio campo ao lead.
-  const leadsComTarefas = await withTarefas(
+  //
+  // A EMPRESA do contato (módulo B2B) entra aqui também, antes das tarefas, pelo mesmo motivo: cada etapa
+  // só acrescenta o próprio campo ao lead.
+  const leadsComEmpresa = await withEmpresaDoContato(
     supabase,
     (pipeline as Pipeline).organization_id,
     leadsComScore.leads,
+  );
+  const leadsComTarefas = await withTarefas(
+    supabase,
+    (pipeline as Pipeline).organization_id,
+    leadsComEmpresa.leads,
   );
   if (leadsComTarefas.error) {
     return fail("internal_error", leadsComTarefas.error, 500, { requestId });
