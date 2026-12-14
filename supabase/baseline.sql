@@ -34386,13 +34386,17 @@ comment on function public.fn_finalizar_comanda(uuid, uuid, uuid, integer) is
 -- aqui quebraria a instalação de quem não tem o módulo — que é a razão de o
 -- arquivo existir.
 
--- ---- relatório financeiro (migrations 0353 + 0356 + 0444) ----
+-- ---- relatório financeiro (migrations 0353 + 0356 + 0444 + 9675) ----
 -- Agrega NO BANCO: o PostgREST corta em 1000 linhas sem avisar, e somar na
 -- aplicação devolve um número menor com cara de certo (medido nesta base:
 -- R$ 141.436,00 em vez de R$ 641.103,60). Invoker, para a RLS de cada tabela
 -- continuar valendo.
 --
--- O corpo abaixo é o da 0444, que ACRESCENTOU `por_moeda` (os mesmos totais e
+-- O corpo abaixo é o da 9675 (#5902, @samirhvbr), que fez o ramo SEM o módulo
+-- de comandas também separar o caixa por moeda em `por_moeda` (antes era `{}`
+-- fixo, e a tela somava moedas diferentes num bloco só); o ramo com o módulo
+-- e os totais do topo não mudaram. Ela parte da 0444, que ACRESCENTOU
+-- `por_moeda` (os mesmos totais e
 -- listas, separados por moeda — #1531) sobre o da 0356, que ACRESCENTOU
 -- `por_servico` e `por_cliente`; nenhuma das duas mudou a assinatura nem os
 -- campos que já existiam. O apêndice guarda o estado final, nunca as versões
@@ -34418,25 +34422,13 @@ as $fn$
 -- MESMO formato com as seções da comanda vazias e o caixa fechado. Um relatório
 -- que volta `null` faria a tela quebrar num banco sem o módulo, e um relatório
 -- que fingisse "R$ 0,00 em comandas" seria mentira de negócio.
-declare v jsonb;
+declare
+  v jsonb;
+  no_sales jsonb;
 begin
   if to_regclass('public.sales') is null then
-    return jsonb_build_object(
-      'de', p_de,
-      'ate', p_ate,
-      'entradas_cents', coalesce((
-        select sum(amount_cents) from public.financial_entries
-         where organization_id = p_org and status = 'paid' and direction = 'in'
-           and entry_date between p_de and p_ate), 0),
-      'saidas_cents', coalesce((
-        select sum(amount_cents) from public.financial_entries
-         where organization_id = p_org and status = 'paid' and direction = 'out'
-           and entry_date between p_de and p_ate), 0),
-      'saldo_cents', coalesce((
-        select sum(case when direction = 'in' then amount_cents else -amount_cents end)
-          from public.financial_entries
-         where organization_id = p_org and status = 'paid'
-           and entry_date between p_de and p_ate), 0),
+    -- Cash entries remain available on installations without the sales module.
+    no_sales := jsonb_build_object(
       'comandas_finalizadas', 0,
       'comandas_estornadas', 0,
       'faturado_cents', 0,
@@ -34444,8 +34436,31 @@ begin
       'por_forma', '[]'::jsonb,
       'por_profissional', '[]'::jsonb,
       'por_servico', '[]'::jsonb,
-      'por_cliente', '[]'::jsonb,
-      'por_moeda', '{}'::jsonb
+      'por_cliente', '[]'::jsonb
+    );
+    return (
+      with cash as (
+        select currency,
+               coalesce(sum(amount_cents) filter (where direction = 'in'), 0) as received,
+               coalesce(sum(amount_cents) filter (where direction = 'out'), 0) as spent
+          from public.financial_entries
+         where organization_id = p_org and status = 'paid'
+           and entry_date between p_de and p_ate
+         group by currency
+      )
+      select no_sales || jsonb_build_object(
+        'de', p_de,
+        'ate', p_ate,
+        'entradas_cents', coalesce(sum(received), 0),
+        'saidas_cents', coalesce(sum(spent), 0),
+        'saldo_cents', coalesce(sum(received - spent), 0),
+        'por_moeda', coalesce(jsonb_object_agg(currency, no_sales || jsonb_build_object(
+          'entradas_cents', received,
+          'saidas_cents', spent,
+          'saldo_cents', received - spent
+        )), '{}'::jsonb)
+      )
+      from cash
     );
   end if;
 
@@ -88676,6 +88691,161 @@ revoke all on function public.fn_attendant_metrics(uuid, timestamptz, timestampt
   from public, anon;
 grant execute on function public.fn_attendant_metrics(uuid, timestamptz, timestamptz, uuid, text)
   to authenticated, service_role;
+
+-- ---- as seis contagens do Inbox numa varredura só (migration 9672, #4325) ----
+-- Espelho de supabase/migrations/20261208061730_9672_contagens_do_inbox_em_uma_passada.sql.
+-- A rota de contagens fazia SEIS varreduras de `conversations` por requisição, e
+-- roda a cada 30 s em toda tela: fila, automático e minhas varriam o conjunto que
+-- casa, e todas/fechadas/arquivadas cresciam com o histórico inteiro. A função
+-- devolve os seis números (mais o pessoal e o mapa por fila, via `grouping sets`)
+-- numa passada só. SECURITY INVOKER: a RLS de conversations continua valendo.
+-- As réguas — pessoal, canais desativados, pré-filtro do comando, listas de
+-- status — continuam no TypeScript e chegam por parâmetro. Com etiqueta escolhida
+-- a rota NÃO usa esta função (a régua do marcador não é reescrita em SQL).
+
+create or replace function public.fn_inbox_contagens(
+  p_org uuid,
+  p_canal uuid default null,
+  p_setor uuid default null,
+  p_atendente uuid default null,
+  p_so_nao_lidas boolean default false,
+  p_usuario uuid default null,
+  p_participadas uuid[] default '{}',
+  p_comandos text[] default '{}',
+  p_prefiltro boolean default true,
+  p_encerrados text[] default '{closed,archived,resolved}',
+  p_terminais text[] default '{closed,archived}',
+  p_desativados uuid[] default '{}',
+  p_pessoais uuid[] default '{}',
+  p_pessoais_visiveis uuid[] default '{}',
+  p_setores uuid[] default '{}',
+  p_teto integer default 100
+) returns jsonb
+language sql
+stable
+security invoker
+set search_path = public
+as $$
+with base as materialized (
+  select
+    c.status,
+    c.assigned_to_user_id,
+    c.sector_id,
+    coalesce(c.contact_id = any(p_pessoais_visiveis), false) as pessoal_proprio,
+    coalesce(c.contact_id = any(p_pessoais), false) as pessoal_excluida,
+    -- O pré-filtro do comando (#4325, item 1): condição NECESSÁRIA de
+    -- `aguardando`/`automatico`, não a decisão. Quem decide é a função.
+    (not p_prefiltro
+      or (c.assigned_to_user_id is null and not (c.status = any(p_encerrados)))) as pref_ok,
+    (p_atendente is null or c.assigned_to_user_id = p_atendente) as do_atendente,
+    -- O filtro de fila da TELA não entra no mapa por fila: cada setor é contado
+    -- com o seu próprio id, e manter o da URL pediria `sector_id = A AND = B`.
+    (p_setor is null or c.sector_id = p_setor) as do_setor,
+    case
+      when (not p_prefiltro
+            or (c.assigned_to_user_id is null and not (c.status = any(p_encerrados))))
+        then public.comando_da_conversa(c)
+    end as comando,
+    (p_usuario is not null and c.assigned_to_user_id = p_usuario)
+      or c.id = any(p_participadas) as minha
+  from public.conversations c
+  where c.organization_id = p_org
+    and (p_canal is null or c.channel_session_id = p_canal)
+    and (not p_so_nao_lidas or c.unread_count_for_assignee > 0)
+    and (coalesce(array_length(p_desativados, 1), 0) = 0
+         or not (c.channel_session_id = any(p_desativados)))
+    -- O pessoal do PRÓPRIO usuário entra para ser contado na aba "Pessoal" e sai
+    -- de todas as outras por `pessoal_excluida`; o pessoal de outra pessoa não
+    -- entra de jeito nenhum. É a mesma exclusão da rota, com o mesmo `not in`.
+    and (coalesce(array_length(p_pessoais, 1), 0) = 0
+         or not coalesce(c.contact_id = any(p_pessoais), false)
+         or coalesce(c.contact_id = any(p_pessoais_visiveis), false))
+), agregado as (
+  select
+    grouping(b.sector_id) = 1 as total,
+    b.sector_id,
+    count(*) filter (where not b.pessoal_excluida and b.do_setor and b.do_atendente and b.pref_ok
+                       and b.comando = any(p_comandos)) as n_fila,
+    -- O mapa por fila não herda o setor da URL (o `semOFiltroDaTela` de antes).
+    count(*) filter (where not b.pessoal_excluida and b.do_atendente and b.pref_ok
+                       and b.comando = any(p_comandos)) as n_fila_mapa,
+    count(*) filter (where not b.pessoal_excluida and b.do_setor and b.do_atendente and b.pref_ok
+                       and b.comando = 'automatico') as n_automatico,
+    -- "Minhas" IGNORA o atendente escolhido pelo gerente: a lista da aba pede
+    -- `assigned_to=me`, que vence a escolha (mesma regra de antes).
+    count(*) filter (where not b.pessoal_excluida and b.do_setor and b.minha
+                       and not (b.status = any(p_terminais))) as n_mine,
+    count(*) filter (where not b.pessoal_excluida and b.do_setor and b.do_atendente
+                       and b.status <> 'archived') as n_all,
+    count(*) filter (where not b.pessoal_excluida and b.do_setor and b.do_atendente
+                       and b.status = 'closed') as n_closed,
+    count(*) filter (where not b.pessoal_excluida and b.do_setor and b.do_atendente
+                       and b.status = 'archived') as n_archived,
+    count(*) filter (where b.pessoal_proprio and b.do_setor and b.do_atendente) as n_pessoal
+  from base b
+  group by grouping sets ((), (b.sector_id))
+), totais as (
+  select
+    coalesce(max(n_fila) filter (where total), 0) as n_fila,
+    coalesce(max(n_automatico) filter (where total), 0) as n_automatico,
+    coalesce(max(n_mine) filter (where total), 0) as n_mine,
+    coalesce(max(n_all) filter (where total), 0) as n_all,
+    coalesce(max(n_closed) filter (where total), 0) as n_closed,
+    coalesce(max(n_archived) filter (where total), 0) as n_archived,
+    coalesce(max(n_pessoal) filter (where total), 0) as n_pessoal,
+    -- O grupo com `sector_id is null` é o das conversas sem fila: não é uma fila.
+    coalesce(jsonb_object_agg(sector_id, n_fila_mapa)
+               filter (where not total and sector_id is not null), '{}'::jsonb) as mapa
+  from agregado
+)
+select jsonb_build_object(
+  'fila', t.n_fila,
+  'automatico', t.n_automatico,
+  'mine', t.n_mine,
+  'all', t.n_all,
+  'closed', least(t.n_closed, greatest(p_teto - 1, 0)),
+  'closed_truncada', t.n_closed >= p_teto,
+  'archived', least(t.n_archived, greatest(p_teto - 1, 0)),
+  'archived_truncada', t.n_archived >= p_teto,
+  'pessoal', t.n_pessoal,
+  -- Toda fila da organização aparece, inclusive com zero: o seletor mostra o
+  -- número ao lado do nome, e chave ausente viraria `undefined` na tela.
+  'por_fila', coalesce(pf.por_fila, '{}'::jsonb)
+)
+from totais t
+cross join lateral (
+  select jsonb_object_agg(s, coalesce((t.mapa ->> s::text)::int, 0)) as por_fila
+  from unnest(p_setores) as s
+) pf;
+$$;
+
+comment on function public.fn_inbox_contagens(
+  uuid, uuid, uuid, uuid, boolean, uuid, uuid[], text[], boolean, text[], text[],
+  uuid[], uuid[], uuid[], uuid[], integer
+) is
+  'As contagens das abas do Inbox numa varredura só (#4325): fila, automático, minhas, todas, fechadas e arquivadas — mais o pessoal e o mapa por fila. SECURITY INVOKER de propósito: a RLS de conversations continua valendo, e um agent em modo own* recebe o próprio escopo. As réguas (pessoal, canais desativados, pré-filtro do comando e marcador) continuam no TypeScript; a função recebe o resultado delas por parâmetro. Não é usada quando há etiqueta escolhida — ali a rota segue no caminho antigo, para não duplicar a régua do marcador em SQL.';
+
+revoke execute on function public.fn_inbox_contagens(
+  uuid, uuid, uuid, uuid, boolean, uuid, uuid[], text[], boolean, text[], text[],
+  uuid[], uuid[], uuid[], uuid[], integer
+) from public, anon;
+grant execute on function public.fn_inbox_contagens(
+  uuid, uuid, uuid, uuid, boolean, uuid, uuid[], text[], boolean, text[], text[],
+  uuid[], uuid[], uuid[], uuid[], integer
+) to authenticated, service_role;
+
+-- ---- aviso de negócio parado nomeia o negócio (migration 9676, #5238) ----
+-- Espelho de supabase/migrations/20261210021509_9676_aviso_de_negocio_parado_nomeia_o_negocio.sql.
+-- O aviso agrupado guarda a lista `[{id}]` dos negócios que o geraram: um item
+-- continua sendo UM aviso, mas a Central passa a nomear e linkar cada negócio.
+-- SÓ o id: nome e etapa saem da leitura autenticada, porque a cascata de
+-- anonimização da LGPD não alcança jsonb gravado. Mora antes da cascata 9243,
+-- como os demais blocos de schema do apêndice.
+alter table public.agent_inbox_items
+  add column if not exists negocios jsonb not null default '[]'::jsonb;
+
+comment on column public.agent_inbox_items.negocios is
+  'Ids dos negócios citados por um aviso da Central (#5238), no formato [{id}]. SÓ o id: nome e etapa são lidos ao vivo (crm_leads.title + crm_stages.name), porque a cascata de anonimização da LGPD não alcança jsonb gravado e um nome guardado aqui sobreviveria à anonimização do titular. Vazio quando o alvo único já está em ref_kind/ref_id. É a lista que a Central usa para linkar cada negócio direto, em vez de mandar a pessoa procurá-lo no Radar.';
 
 -- ---- anonimizar alcança as fichas fundidas: a cascata (migration 9243) ----
 -- Espelho de supabase/migrations/20261107120001_9243_anonimizar_alcanca_fichas_fundidas.sql.
