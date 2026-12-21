@@ -68,6 +68,7 @@ import {
   RETENCAO_RITMO_DE_ENVIO_DIAS_PISO,
   RETENCAO_TELEMETRIA_DE_IA_DIAS_PADRAO,
   RETENCAO_TELEMETRIA_DE_IA_DIAS_PISO,
+  RETENCAO_TOKENS_DE_EXECUCAO_DIAS_PADRAO,
   RETENCAO_AVISO_DE_CASO_DIAS_PADRAO,
   RETENCAO_AVISO_DE_CASO_DIAS_PISO,
   RETENCAO_CONVERSA_DO_CASO_DIAS_PADRAO,
@@ -225,6 +226,14 @@ export interface ResultadoDaRetencao {
   lotes_tracos: number;
   tracos_tem_resto: boolean;
   retencao_traco_dias: number;
+  /**
+   * Os tokens efêmeros das execuções da IA (migration 9677): revogados ou
+   * vencidos há 30+ dias e que nenhuma linha de auditoria cita.
+   */
+  tokens_de_execucao_apagados: number;
+  lotes_tokens_de_execucao: number;
+  tokens_de_execucao_tem_resto: boolean;
+  retencao_tokens_de_execucao_dias: number;
   retencao_fila_dias: number;
   retencao_auditoria_dias: number;
   retencao_espelho_dias: number;
@@ -290,7 +299,8 @@ export interface PodaDb {
       | "fn_expurgar_ritmo_de_envio_vencido"
       | "fn_expurgar_copias_enviadas_vencidas"
       | "fn_expurgar_checkpoints_superados"
-      | "fn_expurgar_traco_do_turno_vencido",
+      | "fn_expurgar_traco_do_turno_vencido"
+      | "fn_expurgar_tokens_de_execucao_vencidos",
     args: { p_retencao_dias: number; p_limite: number },
   ): Promise<{ data: number | null; error: { message: string } | null }>;
   /**
@@ -360,7 +370,8 @@ async function drenar(
     | "fn_expurgar_ritmo_de_envio_vencido"
     | "fn_expurgar_copias_enviadas_vencidas"
     | "fn_expurgar_checkpoints_superados"
-    | "fn_expurgar_traco_do_turno_vencido",
+    | "fn_expurgar_traco_do_turno_vencido"
+    | "fn_expurgar_tokens_de_execucao_vencidos",
   dias: number,
 ): Promise<{ apagadas: number; lotes: number; temResto: boolean }> {
   let apagadas = 0;
@@ -718,6 +729,11 @@ export async function podarHistorico(
   // da migration 9021. O piso de 100 continua no CORPO da função: trocar o knob
   // por "1" aqui não apaga investigação de turno com menos de 100 dias.
   const tracosDrenados = await executarDreno(falhas, "fn_expurgar_traco_do_turno_vencido", () => drenar(db, "fn_expurgar_traco_do_turno_vencido", telemetriaDeIa.dias), zerado);
+  // Os tokens efêmeros das execuções da IA (migration 9677): uma linha de
+  // `api_tokens` por execução, revogada no fim dela. Sem knob — 30 dias é padrão
+  // e piso, no CORPO da função. Token citado pela auditoria NUNCA sai (o FK é
+  // `on delete set null` e a trilha perderia qual execução agiu).
+  const tokensDeExecucaoDrenados = await executarDreno(falhas, "fn_expurgar_tokens_de_execucao_vencidos", () => drenar(db, "fn_expurgar_tokens_de_execucao_vencidos", RETENCAO_TOKENS_DE_EXECUCAO_DIAS_PADRAO), zerado);
   const ritmoDrenado = await executarDreno(falhas, "fn_expurgar_ritmo_de_envio_vencido", () => drenar(db, "fn_expurgar_ritmo_de_envio_vencido", ritmoDeEnvio.dias), zerado);
   const copiasDrenadas = await executarDreno(falhas, "fn_expurgar_copias_enviadas_vencidas", () => drenar(db, "fn_expurgar_copias_enviadas_vencidas", copiasEnviadas.dias), zerado);
   const checkpointsDrenados = await executarDreno(falhas, "fn_expurgar_checkpoints_superados", () => drenar(db, "fn_expurgar_checkpoints_superados", checkpoints.dias), zerado);
@@ -802,6 +818,10 @@ export async function podarHistorico(
     lotes_tracos: tracosDrenados.lotes,
     tracos_tem_resto: tracosDrenados.temResto,
     retencao_traco_dias: telemetriaDeIa.dias,
+    tokens_de_execucao_apagados: tokensDeExecucaoDrenados.apagadas,
+    lotes_tokens_de_execucao: tokensDeExecucaoDrenados.lotes,
+    tokens_de_execucao_tem_resto: tokensDeExecucaoDrenados.temResto,
+    retencao_tokens_de_execucao_dias: RETENCAO_TOKENS_DE_EXECUCAO_DIAS_PADRAO,
     ritmo_de_envio_apagado: ritmoDrenado.apagadas,
     lotes_ritmo_de_envio: ritmoDrenado.lotes,
     ritmo_de_envio_tem_resto: ritmoDrenado.temResto,
@@ -922,6 +942,9 @@ export function houveEfeito(resultado: ResultadoDaRetencao): boolean {
     // de cliente —, mas é a trilha do que o agente FEZ: silêncio aqui seria
     // encolhimento de auditoria, não de telemetria.
     resultado.tracos_apagados > 0 ||
+    // Os tokens efêmeros da IA (9677), pela mesma razão: apagar linha de
+    // `api_tokens` sem trilha seria encolhimento silencioso da lista de acesso.
+    resultado.tokens_de_execucao_apagados > 0 ||
     // #5139: uma rodada que só removeu arquivo órfão da abordagem apagou OBJETO
     // do Storage — mutação que precisa de trilha como qualquer DELETE. Sem esta
     // linha, a limpeza existiria e seria indistinguível de "nada a fazer".

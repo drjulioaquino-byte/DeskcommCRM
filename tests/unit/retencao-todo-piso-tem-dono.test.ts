@@ -74,6 +74,8 @@ const DONO_NO_SQL: Record<string, string> = {
   RITMO_DE_ENVIO: "fn_expurgar_ritmo_de_envio_vencido",
   COPIAS_ENVIADAS: "fn_expurgar_copias_enviadas_vencidas",
   CHECKPOINTS: "fn_expurgar_checkpoints_superados",
+  // migration 9677 — os tokens efêmeros das execuções da IA, no MESMO commit.
+  TOKENS_DE_EXECUCAO: "fn_expurgar_tokens_de_execucao_vencidos",
 };
 
 /**

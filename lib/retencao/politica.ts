@@ -311,6 +311,21 @@ export const RETENCAO_TELEMETRIA_DE_IA_DIAS_PADRAO = 400;
 export const RETENCAO_TELEMETRIA_DE_IA_DIAS_PISO = 100;
 
 /**
+ * 30 dias para os TOKENS EFÊMEROS das execuções da IA (`api_tokens` com nome
+ * `agent-run:<runId>`, migration 9677) — padrão e piso iguais, sem knob de
+ * ambiente: o token já foi revogado no fim da execução e só serve para a tela
+ * mostrar o histórico recente.
+ *
+ * Quem aplica é `fn_expurgar_tokens_de_execucao_vencidos`, com o piso no CORPO.
+ * Ela NUNCA apaga token que a auditoria (ou rascunho, comparecimento, concessão
+ * OAuth) cita: o FK da auditoria é `on delete set null`, e apagar o token
+ * apagaria da trilha de 5 anos QUAL execução fez a ação.
+ */
+export const RETENCAO_TOKENS_DE_EXECUCAO_DIAS_PADRAO = 30;
+/** Piso de 30 dias: o mesmo número do padrão — o corpo da função repete os dois. */
+export const RETENCAO_TOKENS_DE_EXECUCAO_DIAS_PISO = 30;
+
+/**
  * 2 dias para o RITMO DE ENVIO (`pacing_ledger`, migration 0587) — o padrão É o
  * piso, porque nenhum leitor olha mais longe.
  *
