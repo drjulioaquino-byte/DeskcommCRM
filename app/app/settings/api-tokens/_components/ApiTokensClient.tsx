@@ -10,6 +10,7 @@ import {
   useRevokeApiToken,
   type CreatedApiToken,
 } from "@/hooks/team/useApiTokens";
+import { ehExecucaoDaIaEncerrada } from "@/lib/api-tokens/execucao-da-ia";
 import { copyToClipboard } from "@/lib/clipboard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -121,8 +122,11 @@ export function ApiTokensClient() {
   const [scopes, setScopes] = useState<string[]>([]);
   const [expiresInDays, setExpiresInDays] = useState<string>("");
   const [created, setCreated] = useState<CreatedApiToken | null>(null);
+  const [mostrarEncerradas, setMostrarEncerradas] = useState(false);
 
-  const tokens = data?.data ?? [];
+  const todos = data?.data ?? [];
+  const encerradas = todos.filter((tok) => ehExecucaoDaIaEncerrada(tok)).length;
+  const tokens = mostrarEncerradas ? todos : todos.filter((tok) => !ehExecucaoDaIaEncerrada(tok));
 
   const onCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -158,8 +162,26 @@ export function ApiTokensClient() {
         </Button>
       </div>
 
+      {encerradas > 0 ? (
+        <div className="flex sm:justify-end">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="alternar-execucoes-encerradas"
+            onClick={() => setMostrarEncerradas((v) => !v)}
+          >
+            {mostrarEncerradas
+              ? t("Ocultar execuções da IA encerradas")
+              : t("Mostrar execuções da IA encerradas ({n})").replace("{n}", String(encerradas))}
+          </Button>
+        </div>
+      ) : null}
+
       {isLoading ? (
         <p className="text-sm text-muted-foreground">{t("Carregando…")}</p>
+      ) : tokens.length === 0 && encerradas > 0 ? (
+        <p className="text-sm text-muted-foreground">{t("Nenhum token ativo criado por pessoas.")}</p>
       ) : tokens.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t("Nenhum token criado ainda.")}</p>
       ) : (

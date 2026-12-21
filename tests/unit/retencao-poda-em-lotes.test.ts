@@ -394,10 +394,10 @@ describe("podarHistorico — o laço de lotes", () => {
     };
     const r = await podarHistorico(db, {});
 
-    // 19 drenos: 17 pelo rpc (o 15º é o aviso de agendamento, 0753; o 16º é o
-    // traço do turno, 0778; o 17º as chaves de idempotência, 9506) + a mídia +
-    // a décima poda (o DELETE do admin).
-    expect(r.falhas).toHaveLength(19);
+    // 20 drenos: 18 pelo rpc (o 15º é o aviso de agendamento, 0753; o 16º é o
+    // traço do turno, 0778; o 17º as chaves de idempotência, 9506; o 18º os
+    // tokens efêmeros da IA, 9677) + a mídia + a décima poda (o DELETE do admin).
+    expect(r.falhas).toHaveLength(20);
     expect(r.falhas.some((f) => f.includes("conversation_drafts"))).toBe(true);
     expect(r.falhas.some((f) => f.includes("fn_enfileirar_midia_vencida"))).toBe(true);
     expect(r.jobs_apagados).toBe(0);
@@ -451,8 +451,8 @@ describe("podarHistorico — o laço de lotes", () => {
     };
     const r = await podarHistorico(db, {});
 
-    // Só os 17 drenos do rpc falham nesta rodada (mídia e rascunhos vão bem).
-    expect(r.falhas).toHaveLength(17);
+    // Só os 18 drenos do rpc falham nesta rodada (mídia e rascunhos vão bem).
+    expect(r.falhas).toHaveLength(18);
     for (const f of r.falhas) expect(f.length).toBeLessThanOrEqual(300);
   });
 });
@@ -652,6 +652,11 @@ describe("houveEfeito — as duas direções", () => {
     lotes_tracos: 0,
     tracos_tem_resto: false,
     retencao_traco_dias: 400,
+    // Os tokens efêmeros das execuções da IA (migration 9677).
+    tokens_de_execucao_apagados: 0,
+    lotes_tokens_de_execucao: 0,
+    tokens_de_execucao_tem_resto: false,
+    retencao_tokens_de_execucao_dias: 30,
     // Décima oitava etapa (issue #5139): o arquivo órfão da primeira abordagem,
     // removido do Storage. Não é poda de banco — mas é mutação e precisa de
     // trilha como qualquer DELETE (por isso entra em `houveEfeito`).
@@ -700,6 +705,7 @@ describe("houveEfeito — as duas direções", () => {
     // MESMO commit. O traço é metadado do turno (não é texto de cliente), mas é
     // a trilha do que o agente FEZ — apagar sem registro é encolhimento.
     expect(houveEfeito({ ...base, tracos_apagados: 1 })).toBe(true);
+    expect(houveEfeito({ ...base, tokens_de_execucao_apagados: 1 })).toBe(true);
   });
 
   it("...e apagou candidato ao golden set vencido → TAMBÉM audita (0428)", () => {
